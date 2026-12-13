@@ -48,6 +48,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runObserve(args[1:], stdout, stderr)
 	case "drift":
 		return runDrift(args[1:], stdout, stderr)
+	case "reconcile":
+		return runReconcile(args[1:], stdout, stderr)
+	case "prune":
+		return runPrune(args[1:], stdout, stderr)
 	case "version":
 		return runVersion(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
@@ -69,14 +73,25 @@ usage:
   simpul apply <intent.yaml> --reason TEXT  apply a plan and record it in the audit log
   simpul observe                            show the configuration on the device and snapshot it
   simpul drift                              compare the device with the last applied plan
+  simpul reconcile [--once] [--apply]       loop observe and drift; repair a daemon with no loaded state
+  simpul prune                              delete old snapshots for one device
   simpul version                            print the tool version
 
-device flags for plan, apply, observe, and drift:
+device flags for plan, apply, observe, drift, reconcile, and prune:
   --config PATH        swanctl.conf to manage (default /etc/swanctl/swanctl.conf)
   --swanctl-bin PATH   swanctl executable (default swanctl)
   --vici-socket PATH   charon vici socket used for health (default /run/charon.vici)
   --device NAME        device label used in output and audit (default localhost)
   --db PATH            history and audit database (default simpul.db)
+
+snapshot retention flags for observe, reconcile, and prune:
+  --keep N             snapshots to keep per device (default 100, 0 keeps all)
+  --max-age DURATION   delete snapshots older than this (default 720h, 0 disables)
+
+reconcile flags:
+  --once               run one round and exit
+  --apply              repair automatically when the daemon has no loaded state (default off)
+  --interval DURATION  wait between rounds when not --once (default 30s)
 
 apply flags:
   --reason TEXT        required; why this apply is happening
@@ -104,6 +119,47 @@ func (f *deviceFlags) add(fs *flag.FlagSet) {
 
 var deviceValueFlags = map[string]bool{
 	"config": true, "swanctl-bin": true, "vici-socket": true, "device": true, "db": true,
+}
+
+// Snapshot retention defaults: a bounded history is enough for diagnosis, and
+// an unbounded table would grow forever on a loop that observes every round.
+const (
+	defaultSnapshotKeep   = 100
+	defaultSnapshotMaxAge = 720 * time.Hour
+)
+
+// retentionFlags are the snapshot retention policy shared by observe,
+// reconcile, and prune. A zero value disables that limit.
+type retentionFlags struct {
+	keep   int
+	maxAge time.Duration
+}
+
+func (f *retentionFlags) add(fs *flag.FlagSet) {
+	fs.IntVar(&f.keep, "keep", defaultSnapshotKeep, "snapshots to keep per device (0 keeps all)")
+	fs.DurationVar(&f.maxAge, "max-age", defaultSnapshotMaxAge, "delete snapshots older than this (0 disables)")
+}
+
+func (f retentionFlags) validate() error {
+	if f.keep < 0 {
+		return fmt.Errorf("--keep must not be negative, got %d", f.keep)
+	}
+	if f.maxAge < 0 {
+		return fmt.Errorf("--max-age must not be negative, got %s", f.maxAge)
+	}
+	return nil
+}
+
+func (f retentionFlags) describe() string {
+	keep := "keep all"
+	if f.keep > 0 {
+		keep = fmt.Sprintf("keep %d", f.keep)
+	}
+	age := "no age limit"
+	if f.maxAge > 0 {
+		age = fmt.Sprintf("max age %s", f.maxAge)
+	}
+	return keep + ", " + age
 }
 
 func (f deviceFlags) target() driver.Device { return driver.Device{Name: f.device} }
@@ -397,17 +453,27 @@ func runObserve(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("observe", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: simpul observe [--config PATH] [--swanctl-bin PATH] [--vici-socket PATH] [--device NAME] [--db PATH]")
+		fmt.Fprintln(fs.Output(), "usage: simpul observe [--config PATH] [--swanctl-bin PATH] [--vici-socket PATH] [--device NAME] [--db PATH] [--keep N] [--max-age DURATION]")
 	}
 	var flags deviceFlags
 	flags.add(fs)
+	var retention retentionFlags
+	retention.add(fs)
 
-	positional, err := parseArgs(fs, args, deviceValueFlags)
+	valueFlags := map[string]bool{
+		"config": true, "swanctl-bin": true, "vici-socket": true, "device": true, "db": true,
+		"keep": true, "max-age": true,
+	}
+	positional, err := parseArgs(fs, args, valueFlags)
 	if err != nil {
 		return 2
 	}
 	if len(positional) != 0 {
 		fs.Usage()
+		return 2
+	}
+	if err := retention.validate(); err != nil {
+		fmt.Fprintf(stderr, "simpul observe: %v\n", err)
 		return 2
 	}
 
@@ -462,7 +528,58 @@ func runObserve(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "simpul observe: %v\n", err)
 		return 1
 	}
+	pruned, pruneErr := pruneSnapshots(ctx, flags.db, flags.device, retention)
+	if pruneErr != nil {
+		fmt.Fprintf(stderr, "simpul observe: %v\n", pruneErr)
+		return 1
+	}
 	fmt.Fprintf(stdout, "\nsnapshot: recorded as %d\n", id)
+	fmt.Fprintf(stdout, "retention: pruned %d old snapshots (%s)\n", pruned, retention.describe())
+	return 0
+}
+
+// runPrune applies the snapshot retention policy without observing the device.
+func runPrune(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "usage: simpul prune [--device NAME] [--db PATH] [--keep N] [--max-age DURATION]")
+	}
+	var flags deviceFlags
+	flags.add(fs)
+	var retention retentionFlags
+	retention.add(fs)
+
+	valueFlags := map[string]bool{
+		"config": true, "swanctl-bin": true, "vici-socket": true, "device": true, "db": true,
+		"keep": true, "max-age": true,
+	}
+	positional, err := parseArgs(fs, args, valueFlags)
+	if err != nil {
+		return 2
+	}
+	if len(positional) != 0 {
+		fs.Usage()
+		return 2
+	}
+	if err := retention.validate(); err != nil {
+		fmt.Fprintf(stderr, "simpul prune: %v\n", err)
+		return 2
+	}
+
+	fmt.Fprintf(stdout, "device: %s\npolicy: %s\n", flags.device, retention.describe())
+	if retention.keep == 0 && retention.maxAge == 0 {
+		fmt.Fprintln(stdout, "pruned: 0 old snapshots (retention disabled)")
+		return 0
+	}
+
+	ctx := context.Background()
+	removed, err := pruneSnapshots(ctx, flags.db, flags.device, retention)
+	if err != nil {
+		fmt.Fprintf(stderr, "simpul prune: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "pruned: %d old snapshots\n", removed)
 	return 0
 }
 
@@ -666,6 +783,21 @@ func recordSnapshot(ctx context.Context, dbPath string, snapshot store.Snapshot)
 	}
 	defer s.Close()
 	return s.RecordSnapshot(ctx, snapshot)
+}
+
+// pruneSnapshots enforces the retention policy for one device. It opens the
+// database the same way observe and reconcile do, so the policy is identical
+// whichever command triggers it.
+func pruneSnapshots(ctx context.Context, dbPath, device string, retention retentionFlags) (int64, error) {
+	if retention.keep == 0 && retention.maxAge == 0 {
+		return 0, nil
+	}
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return 0, err
+	}
+	defer s.Close()
+	return s.PruneSnapshots(ctx, device, retention.keep, retention.maxAge)
 }
 
 func recordAppliedPlan(ctx context.Context, dbPath string, plan store.AppliedPlan) error {

@@ -1,0 +1,60 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// PruneSnapshots enforces the snapshot retention policy for one device. It
+// keeps the newest keep snapshots and deletes any snapshot older than maxAge.
+// A zero keep or maxAge disables that limit; zero for both deletes nothing.
+//
+// Only device_snapshots is touched. applied_plans is the drift baseline, not
+// history, and must survive every prune.
+func (s *Store) PruneSnapshots(ctx context.Context, device string, keep int, maxAge time.Duration) (int64, error) {
+	if keep < 0 {
+		return 0, fmt.Errorf("snapshot retention: keep must not be negative, got %d", keep)
+	}
+	if maxAge < 0 {
+		return 0, fmt.Errorf("snapshot retention: max age must not be negative, got %s", maxAge)
+	}
+	if keep == 0 && maxAge == 0 {
+		return 0, nil
+	}
+
+	var removed int64
+	if keep > 0 {
+		result, err := s.db.ExecContext(ctx, `
+			DELETE FROM device_snapshots
+			WHERE device = ? AND id NOT IN (
+				SELECT id FROM device_snapshots WHERE device = ? ORDER BY id DESC LIMIT ?
+			)`, device, device, keep)
+		if err != nil {
+			return removed, fmt.Errorf("prune snapshots by count: %w", err)
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return removed, fmt.Errorf("prune snapshots by count: %w", err)
+		}
+		removed += count
+	}
+
+	if maxAge > 0 {
+		cutoff := time.Now().Add(-maxAge).UTC().Format(time.RFC3339)
+		// julianday parses the stored RFC3339 timestamps, including ones
+		// seeded with a non-UTC offset, so the comparison stays absolute.
+		result, err := s.db.ExecContext(ctx, `
+			DELETE FROM device_snapshots
+			WHERE device = ? AND julianday(observed_at) < julianday(?)`, device, cutoff)
+		if err != nil {
+			return removed, fmt.Errorf("prune snapshots by age: %w", err)
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return removed, fmt.Errorf("prune snapshots by age: %w", err)
+		}
+		removed += count
+	}
+	return removed, nil
+}

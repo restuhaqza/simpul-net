@@ -16,6 +16,13 @@ type fakeVici struct {
 
 func serveFakeVici(t *testing.T, socket string, daemon fakeVici) {
 	t.Helper()
+	serveViciListener(t, socket, func() fakeVici { return daemon })
+}
+
+// serveViciListener accepts health queries and asks state for the daemon each
+// time, so a test can change what the daemon reports between two calls.
+func serveViciListener(t *testing.T, socket string, state func() fakeVici) {
+	t.Helper()
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatalf("listen %s: %v", socket, err)
@@ -28,7 +35,7 @@ func serveFakeVici(t *testing.T, socket string, daemon fakeVici) {
 			if err != nil {
 				return
 			}
-			go serveFakeViciConn(conn, daemon)
+			go serveFakeViciConn(conn, state())
 		}
 	}()
 }

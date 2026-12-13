@@ -1,6 +1,6 @@
 # simpul
 
-Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 adds device snapshots, `drift`, secret fingerprints, and daemon health.
+Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 added device snapshots, `drift`, secret fingerprints, and daemon health; P3 adds an automatic `reconcile` loop and snapshot retention.
 
 ## Build and test
 
@@ -17,7 +17,7 @@ The binary is `./simpul` after `go build -o simpul ./cmd/simpul`.
 SIMPUL_DOCKER_TESTS=1 go test ./internal/driver/strongswan -run Integration -v
 ```
 
-It builds two strongSwan peers, loads an intent on each side, applies one through the driver, and checks the SA, daemon health over vici, secret fingerprinting, and the no-op second apply. See [docs/spec.md](docs/spec.md#integration-test) for prerequisites.
+It builds two strongSwan peers, loads an intent on each side, applies one through the driver, and checks the SA, daemon health over vici, secret fingerprinting, and the no-op second apply. The same run proves reconcile: it wipes the daemon's loaded state, repairs it, pings the tunnel to `ESTABLISHED`, and checks that file drift, idle traps, and missing baselines behave as specified. The peers use strongSwan's kernel-netlink backend, so the host kernel needs ESP support (`esp4` or built in); the test needs `NET_ADMIN` containers but not `/dev/net/tun`. See [docs/spec.md](docs/spec.md#integration-test) for details.
 
 ## Commands
 
@@ -27,6 +27,8 @@ simpul plan testdata/intent.yaml --config ./swanctl.conf # show what apply would
 simpul apply testdata/intent.yaml --reason "..." --config ./swanctl.conf
 simpul observe --config ./swanctl.conf                   # read the device, print health, snapshot it
 simpul drift --config ./swanctl.conf                     # compare with the last applied plan
+simpul reconcile --once --apply --config ./swanctl.conf  # observe/drift, repair only a lost daemon state
+simpul prune --keep 50 --max-age 720h                    # delete old snapshots for one device
 simpul version
 ```
 
@@ -71,17 +73,27 @@ DRIFT: 1 deviation from the last applied plan
 
 Drift also fails when the managed file was edited or deleted out of band, and reports any connection the daemon loaded that is not in the baseline. An idle `trap` connection with no SA is reported as `absent` but is not itself drift.
 
+## Reconcile and retention
+
+`simpul reconcile` repeats observe, drift, and repair. Without `--once` it runs every `--interval` (default 30s) until interrupted; `--once` runs one round and returns its result. `--apply` is off by default, so a plain run only reports.
+
+Automatic repair is intentionally narrow. Reconcile writes to the device only when health is available, the managed file matches the applied plan, the baseline expects at least one connection, and the daemon has loaded no connection at all. Changed fields, a file edited or deleted out of band, one missing connection among several, extra loaded connections, and any health error are reported and never written. A device without an applied-plan baseline is reported as having no baseline; an idle trap with no SA is clean.
+
+The repair reloads the applied config and its credentials through the driver, not by hand-editing the file. Every round is audited. A repair first writes an audit row with result `repairing` and the generated reason `reconcile: daemon has no loaded state`, then finalizes it to `repaired` or `failed: ...`; if that row cannot be written, reconcile refuses to repair. `--once` exits 0 when clean or repaired with a clean post-repair inspection, and 1 when drift remains, there is no baseline, or an error occurred.
+
+Snapshots no longer grow without bound. `observe` applies retention after every snapshot, and `simpul prune` applies it on demand, both with `--keep N` (default 100 per device, 0 keeps all) and `--max-age DURATION` (default 720h, 0 disables). Negative values are rejected. Retention deletes only rows in `device_snapshots`; the applied-plan baseline in `applied_plans` survives every prune, which the tests check explicitly.
+
 ## Layout
 
 ```
-cmd/simpul                   CLI: validate, plan, apply, observe, drift, version
+cmd/simpul                   CLI: validate, plan, apply, observe, drift, reconcile, prune, version
 internal/intent              intent types, YAML loader, cross-reference checks
 internal/resolve             group selector language and prefix resolution
 internal/policy              built-in rules that need no device
 internal/render              intent to swanctl.conf, with golden-file tests
 internal/driver              Driver contract, structural diff, health types, fake driver
 internal/driver/strongswan   swanctl.conf parser, vici client, secret fingerprint, integration test
-internal/store               SQLite schema, migrations, audit, snapshots, applied plans
+internal/store               SQLite schema, migrations, audit, snapshots, retention, applied plans
 internal/api                 HTTP API skeleton (TODO)
 internal/audit               audit event types (TODO)
 testdata                     intent examples, render goldens, resolution golden

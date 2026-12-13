@@ -2,6 +2,7 @@ package strongswan
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -16,16 +17,17 @@ import (
 	"github.com/restuhaqza/simpul-net/internal/driver"
 	"github.com/restuhaqza/simpul-net/internal/intent"
 	"github.com/restuhaqza/simpul-net/internal/render"
+	"github.com/restuhaqza/simpul-net/internal/store"
 )
 
 // TestIntegrationDockerTunnel drives the driver against a real charon. It is
-// opt-in because it builds an image and starts privileged containers:
+// opt-in because it builds an image and starts containers with NET_ADMIN:
 //
 //	SIMPUL_DOCKER_TESTS=1 go test ./internal/driver/strongswan -run Integration -v
 //
-// The two peers run strongSwan's userland IPsec backend so the test also works
-// on kernels that do not build ESP in (CONFIG_INET_ESP=n), which includes the
-// sandbox this was developed in. IKE, ESP, and swanctl still run for real.
+// The two peers use strongSwan's kernel-netlink backend, so the host kernel
+// must support ESP (the esp4 module, loaded on demand, or ESP built in). IKE,
+// ESP, and swanctl run for real; ESP encryption happens in the kernel.
 func TestIntegrationDockerTunnel(t *testing.T) {
 	if os.Getenv("SIMPUL_DOCKER_TESTS") != "1" {
 		t.Skip("set SIMPUL_DOCKER_TESTS=1 to run the Docker integration test")
@@ -36,10 +38,6 @@ func TestIntegrationDockerTunnel(t *testing.T) {
 	if out, err := exec.Command("docker", "info").CombinedOutput(); err != nil {
 		t.Fatalf("docker is not usable: %v\n%s", err, out)
 	}
-	if _, err := os.Stat("/dev/net/tun"); err != nil {
-		t.Fatalf("/dev/net/tun is required by the libipsec backend: %v", err)
-	}
-
 	const (
 		secretName  = "SIMPUL_IT_PSK"
 		secretValue = "simpul-integration-secret"
@@ -86,7 +84,6 @@ func TestIntegrationDockerTunnel(t *testing.T) {
 			"--network", network,
 			"--ip", peer.ip,
 			"--cap-add", "NET_ADMIN",
-			"--device", "/dev/net/tun",
 			"-v", peer.dir + ":" + peer.dir}
 		if peer.run != "" {
 			args = append(args, "-v", peer.run+":/run")
@@ -311,6 +308,218 @@ func TestIntegrationDockerTunnel(t *testing.T) {
 	if found && entry.Loaded {
 		t.Fatalf("health should report hq-branch as not loaded, got %+v", health)
 	}
+
+	// --- reconcile and retention proof ------------------------------------
+	//
+	// At this point the managed file still matches the applied config but the
+	// daemon has lost every loaded connection. That is the only state
+	// reconcile repairs. The CLI runs on the host; --swanctl-bin is a wrapper
+	// so its swanctl calls land in the peer container.
+	socketPath := d.ViciSocket
+	dbPath := filepath.Join(dirA, "simpul.db")
+	wrapper := writeSwanctlWrapper(t, peerA)
+	binary := buildSimpul(t)
+	intentA := writeAdjustedIntent(t, filepath.Join(build, "intent-a.yaml"),
+		filepath.Join(dirA, "intent-a.yaml"), addrA, addrB)
+
+	runCLI := func(expect int, args ...string) string {
+		t.Helper()
+		out, code := execCLI(t, ctx, binary, secretName+"="+secretValue, args...)
+		if code != expect {
+			t.Fatalf("simpul %s exit = %d, want %d:\n%s", strings.Join(args, " "), code, expect, out)
+		}
+		return out
+	}
+
+	baselineOut := runCLI(0, "apply", intentA,
+		"--config", pathA, "--db", dbPath, "--swanctl-bin", wrapper,
+		"--vici-socket", socketPath, "--device", peerA,
+		"--reason", "record the baseline for the reconcile proof")
+	t.Logf("baseline apply (noop, records the applied plan):\n%s", baselineOut)
+	if !strings.Contains(baselineOut, "no changes: nothing written") {
+		t.Fatalf("the baseline apply should be a no-op against the intact file:\n%s", baselineOut)
+	}
+
+	repairOut := runCLI(0, "reconcile", "--once", "--apply",
+		"--config", pathA, "--db", dbPath, "--swanctl-bin", wrapper,
+		"--vici-socket", socketPath, "--device", peerA)
+	t.Logf("reconcile --once --apply (repair):\n%s", repairOut)
+	if !strings.Contains(repairOut, "no connections loaded") && !strings.Contains(repairOut, "not loaded") {
+		t.Fatalf("the repair should start from zero loaded connections:\n%s", repairOut)
+	}
+	for _, want := range []string{
+		"reason: reconcile: daemon has no loaded state",
+		"(repairing)",
+		"(repaired)",
+		"OK: repaired and the device matches the last applied plan",
+	} {
+		if !strings.Contains(repairOut, want) {
+			t.Fatalf("repair output should contain %q:\n%s", want, repairOut)
+		}
+	}
+	if conns := swanctl(t, ctx, peerA, "--list-conns"); !strings.Contains(conns, "hq-branch") {
+		t.Fatalf("the repair should reload hq-branch into the daemon:\n%s", conns)
+	}
+	repairedRow := lastReconcileAudit(t, ctx, dbPath)
+	if repairedRow.Result != "repaired" {
+		t.Fatalf("repair audit result = %q, want repaired", repairedRow.Result)
+	}
+	if repairedRow.Reason != "reconcile: daemon has no loaded state" {
+		t.Fatalf("repair audit reason = %q", repairedRow.Reason)
+	}
+	if repairedRow.PlanID == "" || repairedRow.PlanID != appliedPlanID(t, ctx, dbPath, peerA) {
+		t.Fatalf("repair audit plan id = %q, want the baseline plan id", repairedRow.PlanID)
+	}
+	t.Logf("repair audit row: plan_id=%s result=%s reason=%q summary=%q",
+		repairedRow.PlanID, repairedRow.Result, repairedRow.Reason, repairedRow.Summary)
+
+	// Traffic must bring the reloaded connection to ESTABLISHED.
+	pingUntilTunnel(t, ctx, peerA)
+	sas = waitForSAs(t, ctx, peerA)
+	t.Logf("swanctl --list-sas after repair and ping:\n%s", sas)
+
+	// A field changed out of band is reported and never written, even with
+	// --apply on.
+	original, err := os.ReadFile(pathA)
+	if err != nil {
+		t.Fatalf("read managed config: %v", err)
+	}
+	edited := strings.Replace(string(original), addrB, "198.18.250.250", 1)
+	if edited == string(original) {
+		t.Fatal("test did not change the managed config")
+	}
+	if err := os.WriteFile(pathA, []byte(edited), 0o600); err != nil {
+		t.Fatalf("write changed config: %v", err)
+	}
+	changedStat, err := os.Stat(pathA)
+	if err != nil {
+		t.Fatalf("stat changed config: %v", err)
+	}
+	driftOut, driftCode := execCLI(t, ctx, binary, secretName+"="+secretValue,
+		"reconcile", "--once", "--apply",
+		"--config", pathA, "--db", dbPath, "--swanctl-bin", wrapper,
+		"--vici-socket", socketPath, "--device", peerA)
+	if driftCode == 0 {
+		t.Fatalf("file drift must exit non-zero:\n%s", driftOut)
+	}
+	t.Logf("reconcile --once --apply (file drift):\n%s", driftOut)
+	for _, want := range []string{
+		"config drift:",
+		"update connection hq-branch",
+		"apply: this drift is never repaired automatically",
+	} {
+		if !strings.Contains(driftOut, want) {
+			t.Fatalf("file-drift output should contain %q:\n%s", want, driftOut)
+		}
+	}
+	afterEdit, err := os.ReadFile(pathA)
+	if err != nil {
+		t.Fatalf("read managed config after drift: %v", err)
+	}
+	if string(afterEdit) != edited {
+		t.Fatal("reconcile wrote an out-of-band file change")
+	}
+	afterStat, err := os.Stat(pathA)
+	if err != nil {
+		t.Fatalf("stat managed config after drift: %v", err)
+	}
+	if !afterStat.ModTime().Equal(changedStat.ModTime()) {
+		t.Fatal("reconcile rewrote the managed file although the drift is not repairable")
+	}
+	if conns := swanctl(t, ctx, peerA, "--list-conns"); !strings.Contains(conns, addrB) ||
+		strings.Contains(conns, "198.18.250.250") {
+		t.Fatalf("the daemon should still run the baseline, not the edited file:\n%s", conns)
+	}
+	if row := lastReconcileAudit(t, ctx, dbPath); row.Result != "drift" {
+		t.Fatalf("file-drift audit result = %q, want drift", row.Result)
+	}
+	if err := os.WriteFile(pathA, original, 0o600); err != nil {
+		t.Fatalf("restore managed config: %v", err)
+	}
+
+	// An idle trap is loaded with no SA, which is normal and must not be
+	// repaired. Terminate the SA, then reconcile with --apply.
+	terminateOut := swanctl(t, ctx, peerA, "--terminate", "--ike", "hq-branch")
+	t.Logf("swanctl --terminate:\n%s", terminateOut)
+	waitFor(t, "hq-branch SA termination", func() error {
+		out := swanctl(t, ctx, peerA, "--list-sas")
+		if strings.Contains(out, "ESTABLISHED") {
+			return fmt.Errorf("an SA is still established:\n%s", out)
+		}
+		return nil
+	})
+	idleOut := runCLI(0, "reconcile", "--once", "--apply",
+		"--config", pathA, "--db", dbPath, "--swanctl-bin", wrapper,
+		"--vici-socket", socketPath, "--device", peerA)
+	t.Logf("reconcile --once --apply (idle trap):\n%s", idleOut)
+	for _, want := range []string{"absent (loaded)", "OK: no drift from the last applied plan"} {
+		if !strings.Contains(idleOut, want) {
+			t.Fatalf("idle output should contain %q:\n%s", want, idleOut)
+		}
+	}
+	if row := lastReconcileAudit(t, ctx, dbPath); row.Result != "clean" {
+		t.Fatalf("idle audit result = %q, want clean", row.Result)
+	}
+
+	// A device label without a baseline is reported and never written.
+	noBaselineOut, noBaselineCode := execCLI(t, ctx, binary, secretName+"="+secretValue,
+		"reconcile", "--once", "--apply",
+		"--config", pathA, "--db", dbPath, "--swanctl-bin", wrapper,
+		"--vici-socket", socketPath, "--device", peerA+"-fresh")
+	if noBaselineCode == 0 {
+		t.Fatalf("a device without a baseline must exit non-zero:\n%s", noBaselineOut)
+	}
+	t.Logf("reconcile --once --apply (no baseline):\n%s", noBaselineOut)
+	if !strings.Contains(noBaselineOut, "NO BASELINE") {
+		t.Fatalf("no-baseline output should say so:\n%s", noBaselineOut)
+	}
+	if conns := swanctl(t, ctx, peerA, "--list-conns"); !strings.Contains(conns, "hq-branch") {
+		t.Fatalf("a device without a baseline must not be written:\n%s", conns)
+	}
+	if row := lastReconcileAudit(t, ctx, dbPath); row.Result != "no-baseline" {
+		t.Fatalf("no-baseline audit result = %q, want no-baseline", row.Result)
+	}
+
+	// Retention: observe with a small keep value, then show a max-age prune.
+	// The applied plan is a separate table and must survive both.
+	var observeOut string
+	for i := 0; i < 4; i++ {
+		observeOut = runCLI(0, "observe",
+			"--config", pathA, "--db", dbPath, "--vici-socket", socketPath,
+			"--device", peerA, "--keep", "2", "--max-age", "0")
+	}
+	t.Logf("last observe with --keep 2:\n%s", observeOut)
+	if got := snapshotCount(t, ctx, dbPath, peerA); got != 2 {
+		t.Fatalf("snapshots after observe with --keep 2 = %d, want 2", got)
+	}
+	planBefore := appliedPlanID(t, ctx, dbPath, peerA)
+	if planBefore == "" {
+		t.Fatal("the applied plan disappeared during observe retention")
+	}
+
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if _, err := s.RecordSnapshot(ctx, store.Snapshot{
+		Device: peerA,
+		At:     time.Now().Add(-48 * time.Hour),
+	}); err != nil {
+		t.Fatalf("seed a backdated snapshot: %v", err)
+	}
+	s.Close()
+	seeded := snapshotCount(t, ctx, dbPath, peerA)
+	pruneOut := runCLI(0, "prune",
+		"--db", dbPath, "--device", peerA, "--keep", "0", "--max-age", "24h")
+	t.Logf("prune --keep 0 --max-age 24h:\n%s", pruneOut)
+	pruned := snapshotCount(t, ctx, dbPath, peerA)
+	if pruned != seeded-1 {
+		t.Fatalf("max-age prune left %d snapshots, want %d", pruned, seeded-1)
+	}
+	if planAfter := appliedPlanID(t, ctx, dbPath, peerA); planAfter != planBefore {
+		t.Fatalf("the applied plan changed across pruning: %q -> %q", planBefore, planAfter)
+	}
+	t.Logf("retention: seeded=%d after prune=%d; applied plan %s survived", seeded, pruned, planBefore)
 }
 
 const integrationImage = "simpul-strongswan-integration:latest"
@@ -463,6 +672,117 @@ func docker(t *testing.T, args ...string) string {
 
 func dockerIgnore(args ...string) {
 	exec.Command("docker", args...).Run()
+}
+
+// buildSimpul builds the CLI so the proof exercises the real command surface,
+// not just the driver. The test runs in the strongswan package directory.
+func buildSimpul(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "simpul")
+	cmd := exec.Command("go", "build", "-o", path, "./cmd/simpul")
+	cmd.Dir = filepath.Join("..", "..", "..")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build simpul: %v\n%s", err, out)
+	}
+	return path
+}
+
+func execCLI(t *testing.T, ctx context.Context, binary, envKV string, args ...string) (string, int) {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Env = append(os.Environ(), envKV)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return string(out), 0
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return string(out), exitErr.ExitCode()
+	}
+	t.Fatalf("run simpul %s: %v", strings.Join(args, " "), err)
+	return "", 0
+}
+
+// writeSwanctlWrapper makes the CLI's swanctl calls run inside the peer.
+func writeSwanctlWrapper(t *testing.T, container string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "swanctl")
+	script := fmt.Sprintf("#!/bin/sh\nexec docker exec %s swanctl \"$@\"\n", container)
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write swanctl wrapper: %v", err)
+	}
+	return path
+}
+
+// writeAdjustedIntent copies an intent with the test network's addresses.
+func writeAdjustedIntent(t *testing.T, source, target, addrA, addrB string) string {
+	t.Helper()
+	data, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatalf("read %s: %v", source, err)
+	}
+	text := strings.ReplaceAll(string(data), "198.18.0.10", addrA)
+	text = strings.ReplaceAll(text, "198.18.0.20", addrB)
+	if err := os.WriteFile(target, []byte(text), 0o644); err != nil {
+		t.Fatalf("write %s: %v", target, err)
+	}
+	return target
+}
+
+type auditRow struct {
+	PlanID  string
+	Summary string
+	Reason  string
+	Result  string
+}
+
+func lastReconcileAudit(t *testing.T, ctx context.Context, dbPath string) auditRow {
+	t.Helper()
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer s.Close()
+	var row auditRow
+	if err := s.DB().QueryRowContext(ctx, `
+		SELECT plan_id, summary, reason, result FROM audit_log
+		WHERE action = 'reconcile' ORDER BY id DESC LIMIT 1`).
+		Scan(&row.PlanID, &row.Summary, &row.Reason, &row.Result); err != nil {
+		t.Fatalf("read reconcile audit row: %v", err)
+	}
+	return row
+}
+
+func appliedPlanID(t *testing.T, ctx context.Context, dbPath, device string) string {
+	t.Helper()
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer s.Close()
+	applied, found, err := s.LastAppliedPlan(ctx, device)
+	if err != nil {
+		t.Fatalf("read applied plan: %v", err)
+	}
+	if !found {
+		return ""
+	}
+	return applied.PlanID
+}
+
+func snapshotCount(t *testing.T, ctx context.Context, dbPath, device string) int {
+	t.Helper()
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer s.Close()
+	var count int
+	if err := s.DB().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM device_snapshots WHERE device = ?`, device).Scan(&count); err != nil {
+		t.Fatalf("count snapshots: %v", err)
+	}
+	return count
 }
 
 // cloneForPlan deep-copies a config so a test can edit it without touching the

@@ -91,7 +91,11 @@ Every driver ships with a fake implementation, so the plan and apply flow can be
 SIMPUL_DOCKER_TESTS=1 go test ./internal/driver/strongswan -run Integration -v
 ```
 
-It builds two peers from `internal/driver/strongswan/testdata/docker`, connects them over a Docker bridge, loads a Simpul-rendered intent on each side, applies peer A's intent through the driver, and checks that the connection reaches the daemon, that traffic brings the tunnel to `ESTABLISHED` with an `INSTALLED` CHILD_SA carrying packets, and that a second apply writes nothing and does not reload. It also dials peer A's vici socket directly to check health, rotates the PSK to check that the plan id and fingerprint change, and unloads the connection behind Simpul's back to check that `Read` still sees the file while `Health` reports the loss. Prerequisites are a working Docker daemon, permission to run `NET_ADMIN` containers, and `/dev/net/tun`. The peers use strongSwan's userland `kernel-libipsec` backend because test kernels often do not build ESP in (`CONFIG_INET_ESP=n`); IKE, ESP, and swanctl still run for real. The test chooses a random `198.18.x.0/24` subnet, mounts a host directory at `/run` to reach the vici socket, and removes its containers and network afterwards.
+It builds two peers from `internal/driver/strongswan/testdata/docker`, connects them over a Docker bridge, loads a Simpul-rendered intent on each side, applies peer A's intent through the driver, and checks that the connection reaches the daemon, that traffic brings the tunnel to `ESTABLISHED` with an `INSTALLED` CHILD_SA carrying packets, and that a second apply writes nothing and does not reload. It also dials peer A's vici socket directly to check health, rotates the PSK to check that the plan id and fingerprint change, and unloads the connection behind Simpul's back to check that `Read` still sees the file while `Health` reports the loss.
+
+From there the same test proves the reconcile and retention behavior end to end. It records a baseline with `simpul apply`, runs `simpul reconcile --once --apply` against the daemon that lost its loaded state, and checks the audit row, the reloaded connection, and an `ESTABLISHED`/`INSTALLED` SA after a ping. It then edits the managed file out of band and confirms reconcile reports the drift without rewriting the file or reloading the daemon, terminates the SA and confirms an idle `trap` is clean, and checks that a device label without a baseline is never repaired. Finally it observes with `--keep 2`, seeds a backdated snapshot, runs `prune --keep 0 --max-age 24h`, and checks that only snapshots were deleted while the applied plan survived.
+
+The peers use strongSwan's kernel-netlink backend, so the host kernel must support ESP: the `esp4` module (loaded on demand) or ESP built in. The test needs a working Docker daemon and permission to run containers with `NET_ADMIN`; it does not need `/dev/net/tun`. IKE, ESP, and swanctl run for real, and ESP encryption happens in the kernel. The test chooses a random `198.18.x.0/24` subnet, mounts a host directory at `/run` to reach the vici socket, and removes its containers and network afterwards.
 
 ## CLI
 
@@ -101,12 +105,16 @@ simpul plan <intent.yaml>                 show the diff against the device
 simpul apply <intent.yaml> --reason TEXT  apply, audit, and record the drift baseline
 simpul observe                            read the device, print health, record a snapshot
 simpul drift                              compare the device with the last applied plan
+simpul reconcile [--once] [--apply]       loop observe and drift; repair only a daemon with no loaded state
+simpul prune                              delete old snapshots for one device
 simpul version
 ```
 
-Device flags are `--config` (default `/etc/swanctl/swanctl.conf`), `--swanctl-bin` (default `swanctl`), `--vici-socket` (default `/run/charon.vici`, also `SIMPUL_VICI_SOCKET`), `--device` (label, default `localhost`), and `--db` (history and audit database, default `simpul.db`). `apply` also takes `--actor` (default `$SIMPUL_ACTOR`, then `$USER`) and `--dry-run`.
+Device flags are `--config` (default `/etc/swanctl/swanctl.conf`), `--swanctl-bin` (default `swanctl`), `--vici-socket` (default `/run/charon.vici`, also `SIMPUL_VICI_SOCKET`), `--device` (label, default `localhost`), and `--db` (history and audit database, default `simpul.db`). `apply` also takes `--actor` (default `$SIMPUL_ACTOR`, then `$USER`) and `--dry-run`. `reconcile` also takes `--actor`.
 
-`observe` prints the parsed configuration, the daemon health, and the id of the snapshot it recorded. A health failure is printed as `daemon: unavailable: ...` and still recorded in the snapshot; only a failed read or a failed snapshot write exits non-zero.
+Snapshot retention flags are shared by `observe`, `reconcile`, and `prune`: `--keep` (default 100 snapshots per device, 0 keeps all) and `--max-age` (default 720h, 0 disables the age limit). A negative value is rejected with exit 2. `observe` applies the policy after every snapshot and prints the number pruned; `prune` applies it on demand without reading the device and prints the same count.
+
+`observe` prints the parsed configuration, the daemon health, the id of the snapshot it recorded, and the retention result. A health failure is printed as `daemon: unavailable: ...` and still recorded in the snapshot; only a failed read, snapshot write, or prune exits non-zero.
 
 `drift` prints the baseline plan id and time, configuration changes with field-level before and after values, and the daemon health. It exits 0 only when the configuration matches the last applied plan, every baseline connection is loaded by the daemon, and the daemon has loaded no extra connection. It exits 1 on any deviation, no baseline, an unreadable device, or an unverifiable daemon. A clean run looks like:
 
@@ -119,18 +127,83 @@ daemon:
 OK: no drift from the last applied plan
 ```
 
-A daemon that lost a connection while the file stayed intact produces:
+A daemon that lost its loaded state while the file stayed intact produces:
 
 ```
 config: matches the last applied plan
 
 daemon: no connections loaded
-
 daemon drift:
   - connection hq-branch is not loaded by the daemon
 
 DRIFT: 1 deviation from the last applied plan
 ```
+
+### Reconcile
+
+`simpul reconcile` repeats observe, drift, and repair-if-permitted. Without `--once` it runs a round, sleeps `--interval` (default 30s), and repeats until interrupted. `--once` runs one round and returns the result as an exit code.
+
+Automatic repair is deliberately narrow. A round repairs only when all of these hold: health is available, the managed config matches the applied plan, the baseline expects at least one connection, and the daemon has loaded no connection at all. Every other drift class is reported and never written: changed fields, a file edited or deleted out of band, one missing connection among several, extra loaded connections, and any health error. A device with no applied-plan baseline is reported as having no baseline and is never repaired. An idle `trap` connection that is loaded with no SA is normal and is reported clean.
+
+The repair builds a diff from empty observed state to the applied baseline config and hands it to the driver, so the config and its credentials are reloaded through the same apply path as a normal apply. The generated reason `reconcile: daemon has no loaded state` is written to the audit log with result `repairing` before the device is touched; the row is then finalized to `repaired` or `failed: ...`. If that row cannot be written, reconcile refuses to repair. A repair must also pass a post-repair inspection; if drift remains, the round exits 1.
+
+```
+$ simpul reconcile --once --apply
+device: hq-fw (strongswan)
+config: /etc/swanctl/swanctl.conf
+apply: on
+baseline: plan 8f85707a1b2c3d4e applied 2026-12-13T09:47:26Z
+
+config: matches the last applied plan
+
+daemon:
+  hq-branch  installed (not loaded)
+
+repair: reconcile: daemon has no loaded state
+reason: reconcile: daemon has no loaded state
+audit: recorded as 12 (repairing)
+repair: reloaded /etc/swanctl/swanctl.conf through swanctl
+
+post-repair:
+config: matches the last applied plan
+
+daemon:
+  hq-branch  installed (loaded)
+audit: finalized as 12 (repaired)
+OK: repaired and the device matches the last applied plan
+```
+
+An idle trap is clean, so `--apply` does nothing:
+
+```
+config: matches the last applied plan
+
+daemon:
+  hq-branch  absent (loaded)
+
+OK: no drift from the last applied plan
+audit: recorded as 13 (clean)
+```
+
+A file changed out of band, with `--apply` on, is reported only:
+
+```
+config drift:
+  update connection hq-branch
+      remote_addrs: 198.18.250.250 -> 198.18.5.20
+
+daemon:
+  hq-branch  installed (loaded)
+
+DRIFT: 1 deviation from the last applied plan
+apply: this drift is never repaired automatically
+reason: reconcile: the managed file differs from the applied plan; it is reported and never written automatically
+audit: recorded as 14 (drift)
+```
+
+`reconcile --once` exits 0 when the round is clean, or when a repair succeeds and the post-repair inspection is clean. It exits 1 when drift remains, there is no baseline, health cannot be verified, the audit row cannot be written, or the repair fails. The interval loop keeps running after a failed round; interrupts exit 0.
+
+`prune` deletes snapshots only. The applied-plan baseline lives in `applied_plans`, a separate table, and survives every prune; `prune` reports the number of snapshot rows removed.
 
 Rotating a secret value without changing the intent changes the plan id and yields one change whose field shows only hash prefixes:
 
@@ -142,11 +215,13 @@ changes:
 
 The rotation apply reloads the credential; the next plan is empty and the next apply is a `noop`.
 
-Exit codes: 0 success, 1 intent, device, or drift failure, 2 wrong usage. `apply` refuses to run without `--reason`.
+Exit codes: 0 success, 1 intent, device, drift, or reconcile failure, 2 wrong usage. `apply` refuses to run without `--reason`.
 
 ## Audit
 
 Every apply writes a row to `audit_log`: who (`actor`), when (`at`), the `plan_id`, the diff `summary`, the operator's `reason`, and the `result` (`applied`, `noop`, or `failed: ...`). A no-op apply is still audited.
+
+Every reconcile round also writes one row with action `reconcile`, the round's `plan_id` (the applied baseline's plan id, empty when there is no baseline), a `summary` of the drift or repair diff, a generated `reason`, and a `result`: `clean`, `drift`, `no-baseline`, `failed: ...`, or the repair pair. An automatic repair first writes the row with result `repairing` and the reason `reconcile: daemon has no loaded state`, because the reason must exist before the device is written; after the apply it finalizes the same row to `repaired` or `failed: ...`. If the initial row cannot be written, the repair is refused. This leaves a trace even when the process dies during the apply.
 
 The `plan_id` now hashes the canonical desired config together with the secret-value fingerprint, so rotating a credential produces a new plan id even when the rendered file is unchanged. The audit row and the applied-plan baseline contain only that hash-derived id and per-secret hashes; no secret value is written to the database or printed.
 
@@ -154,13 +229,16 @@ The `plan_id` now hashes the canonical desired config together with the secret-v
 
 SQLite through `modernc.org/sqlite`, so the build stays free of CGO. Tables: `devices`, `prefixes`, `groups`, `group_members`, `tunnels`, `terminations`, `policies`, `snapshots`, `audit_log`, `device_snapshots`, and `applied_plans`. Migrations are numbered and tracked with `PRAGMA user_version`; each migration and its version bump commit in one transaction. Add schema changes as a new entry in `internal/store/schema.go`.
 
-`device_snapshots` appends one row per `observe`: device label, config path, time, the parsed config as JSON, the health report as JSON, and any health error. `applied_plans` keeps one row per device, replaced by the next successful apply: plan id, time, config path, the desired config as JSON, and the secret-value fingerprint as JSON. Both configs contain secret references, never values, and the fingerprint holds only SHA-256 hashes. Snapshot history currently grows without a retention policy.
+`device_snapshots` appends one row per `observe`: device label, config path, time, the parsed config as JSON, the health report as JSON, and any health error. `applied_plans` keeps one row per device, replaced by the next successful apply: plan id, time, config path, the desired config as JSON, and the secret-value fingerprint as JSON. Both configs contain secret references, never values, and the fingerprint holds only SHA-256 hashes.
+
+Snapshot retention runs on every `observe` and on demand through `simpul prune`. Per device it keeps the newest `--keep` rows (default 100) and deletes rows older than `--max-age` (default 720h); zero disables that limit, and both zero deletes nothing. Retention touches `device_snapshots` only. `applied_plans` is the drift baseline, not history, and survives every prune; the tests assert that explicitly.
 
 ## Phases
 
 - **P0 (done):** intent model, validation, selector resolution, policy rules, initial schema, driver contract, `validate`.
 - **P1 (done):** strongSwan renderer, strongSwan driver, `plan`/`apply`/`observe`, audit log, live Docker verification.
-- **P2 (in progress):** device snapshots, `drift` against the last applied plan, secret fingerprints, direct-vici health. Still to come: the HTTP API, the panel, and an automated reconcile loop.
+- **P2 (done):** device snapshots, `drift` against the last applied plan, secret fingerprints, direct-vici health.
+- **P3 (in progress):** automatic `reconcile` with a narrow repair policy and an audit trace, snapshot retention on observe and through `prune`. Still to come: the HTTP API and the panel.
 
 ## Known limitations
 
@@ -168,8 +246,11 @@ SQLite through `modernc.org/sqlite`, so the build stays free of CGO. Tables: `de
 - `Read` parses the `swanctl.conf` Simpul manages. `Health` fills part of the old gap, but loaded connection *field values* are not compared: an out-of-band change that unloads and reloads a connection under the same name, with different proposals or traffic selectors, is invisible if the file is intact. Detecting that means diffing `list-conns` against the file, which is not implemented.
 - Health compares the loaded connection set and SA states. A connection that is loaded and idle because its `trap` policy has seen no traffic is reported as `absent` but is not drift. An IKE_SA without an installed CHILD_SA is reported as `established` and is also not drift.
 - Rendered connections use `start_action = trap`, so `apply` installs a trap policy rather than establishing an SA; the SA comes up when traffic matches. Verification after apply confirms the file matches the plan and that `swanctl --load-all` succeeded, not that every SA came up. The integration test proves the tunnel reaches `ESTABLISHED` once traffic flows.
-- Drift compares against the last applied plan, keyed by the `--device` label. Using different labels for one device creates separate baselines, and a plain `apply` of an unchanged file is a no-op, so it does not repair a daemon that lost its loaded state; that needs a change or an explicit reload until a reconcile loop exists.
+- Drift and reconcile compare against the last applied plan, keyed by the `--device` label. Using different labels for one device creates separate baselines and makes one of them look like it has no baseline.
+- Reconcile repairs only a daemon that has zero loaded connections while the baseline expects at least one. A daemon that lost one connection out of several, or loaded something extra, is reported but left for an operator. Field-level drift is not written automatically either.
+- Reconcile has no leader election. Running two reconcile processes against one database and device is not coordinated; both could repair and audit, though the apply itself is idempotent.
 - Secret rotation is detected only when the referenced environment variable holds a different value at plan time. Drift does not compare secret values (it cannot see the daemon's credentials), so a rotated value is visible through `plan`/`apply`, not `drift`.
 - A secret whose value changes in the environment, with an unchanged intent, produces a plan diff only while a baseline exists from a prior apply. The value itself is never stored; only its SHA-256 hash is kept for comparison.
-- `device_snapshots` grows on every observe; there is no retention or pruning command yet.
-- `Health` needs read access to charon's vici socket (`--vici-socket`, default `/run/charon.vici`). A container or non-root user without access reports `daemon: unavailable`; drift then exits non-zero because health cannot be verified.
+- Retention is per device and only applies to `device_snapshots`. Other history, including the audit log and `applied_plans`, is never pruned.
+- `Health` needs read access to charon's vici socket (`--vici-socket`, default `/run/charon.vici`). A container or non-root user without access reports `daemon: unavailable`; drift and reconcile then exit non-zero, and reconcile never repairs without health.
+- The Docker integration peers use strongSwan's kernel-netlink backend, so the host kernel must support ESP (`esp4` loaded or built in). The test no longer needs `/dev/net/tun`.
