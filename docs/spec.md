@@ -217,9 +217,149 @@ The rotation apply reloads the credential; the next plan is empty and the next a
 
 Exit codes: 0 success, 1 intent, device, drift, or reconcile failure, 2 wrong usage. `apply` refuses to run without `--reason`.
 
+## HTTP API
+
+`simpul serve --config simpul-serve.yaml` exposes the same intent, plan, apply, drift, and baseline machinery over HTTP. One process serves one intent and one device; the configuration names both.
+
+```yaml
+listen: "127.0.0.1:8080"
+intent: /etc/simpul/intent.yaml
+device: hq-fw-01
+swanctl_config: /etc/swanctl/swanctl.conf
+swanctl_bin: swanctl
+vici_socket: /run/charon.vici
+db: /var/lib/simpul/simpul.db
+
+tokens:
+  - name: dashboard
+    scope: read
+    hash: sha256:6f...            # sha256 of the bearer token
+  - name: ci-apply
+    scope: apply
+    hash: sha256:91...
+    expires_at: 2027-01-01T00:00:00Z
+
+mtls:
+  enabled: true
+  cert_file: /etc/simpul/server.crt
+  key_file: /etc/simpul/server.key
+  client_ca_file: /etc/simpul/client-ca.crt
+
+webhook:
+  secret_env: SIMPUL_WEBHOOK_SECRET
+  repo: /srv/simpul
+  intent_in_repo: intent.yaml
+```
+
+`serve` also accepts `--listen` to override the configured address. Generate a token hash locally, for example:
+
+```sh
+printf %s "$SIMPUL_TOKEN" | sha256sum | awk '{print "sha256:"$1}'
+```
+
+### Tokens and scopes
+
+Bearer tokens are stored only as `sha256:<64 hex>` digests; the plaintext token never appears in the config, a log line, or a response. A request needs `Authorization: Bearer <token>`. A missing, unknown, or expired token gets the same `401` body, so an error cannot be used to discover whether a token exists. A valid token with the wrong scope gets `403`.
+
+| Scope | May call |
+| --- | --- |
+| `read` | intent, plan, drift, group members |
+| `apply` | everything `read` may call, plus apply |
+
+A `read` token can never apply, even with a valid plan id and reason. The `expires_at` field is optional; an empty value means the token does not expire.
+
+### Routes
+
+| Method and path | Auth | Success | Other statuses |
+| --- | --- | --- | --- |
+| `GET /healthz` | none | `200` liveness | |
+| `GET /readyz` | none | `200` ready | `503` database or intent not ready |
+| `GET /v1/intent` | read | `200` parsed intent and resolved groups | `401` `403` `422` invalid intent `500` unreadable |
+| `POST /v1/plan` | read | `200` plan id, summary, changes, short secret hashes | `401` `403` `422` `502` device error |
+| `POST /v1/apply` | apply (+ client cert when mTLS is on) | `200` applied or noop | `400` bad body or missing reason, `401`, `403`, `404` unknown plan, `409` stale plan, `422`, `500`, `502` |
+| `GET /v1/drift` | read | `200` drift report, including `baseline:false` when there is none | `401` `403` `500` `502` |
+| `GET /v1/groups/{name}/members` | read | `200` group and its prefixes | `401` `403` `404` unknown group, `422` `500` |
+| `POST /v1/webhooks/github` | HMAC signature | `200` planned, `202` ignored event/action | `400` `401` bad signature, `413` body too large, `422` `500` `502` `503` webhook not configured |
+
+Wrong methods get `405`. Authentication is checked before plan or body validation, so an unauthorized request never learns whether a plan is stale.
+
+```sh
+curl -sS http://127.0.0.1:8080/healthz
+curl -sS http://127.0.0.1:8080/readyz
+```
+
+`POST /v1/plan` takes no body and plans the configured intent against the device. Its `plan_id` binds both the desired config and the observed device state. The server keeps issued ids in memory for 15 minutes and keeps at most 1024. `POST /v1/apply` requires both `plan_id` and a non-empty `reason`:
+
+```sh
+curl -sS -X POST http://127.0.0.1:8080/v1/plan \
+  -H "Authorization: Bearer $SIMPUL_TOKEN"
+
+curl -sS -X POST http://127.0.0.1:8080/v1/apply \
+  -H "Authorization: Bearer $SIMPUL_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"plan_id":"2d5005db2f646cf0","reason":"ticket OPS-42"}'
+```
+
+An id this server never issued returns `404 unknown plan`. An id it issued whose device or intent changed since returns `409 plan is stale; request a new plan`. Successful applies write `audit_log` with the token **name** as `actor`, the API plan id, the diff summary, the operator's reason, and `applied` or `noop`; a failed apply records `failed: ...`. The applied-plan baseline is written only after a successful apply, using the same plan id.
+
+`GET /v1/intent` returns the parsed intent and the resolved groups:
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/intent \
+  -H "Authorization: Bearer $SIMPUL_TOKEN"
+
+curl -sS http://127.0.0.1:8080/v1/groups/hq-prod/members \
+  -H "Authorization: Bearer $SIMPUL_TOKEN"
+```
+
+`GET /v1/drift` compares the device with the last applied plan, not with the last observation, and returns changes, health, daemon deviations, and the baseline plan id. A drift read never moves the baseline:
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/drift \
+  -H "Authorization: Bearer $SIMPUL_TOKEN"
+```
+
+```json
+{
+  "device": "hq-fw-01",
+  "baseline": true,
+  "plan_id": "2d5005db2f646cf0",
+  "applied_at": "2026-12-13T11:30:59Z",
+  "drift": true,
+  "config_matches": false,
+  "changes": [
+    {"kind": "update", "object": "connection hq-branch",
+     "fields": [{"field": "remote_addrs", "before": "198.18.5.20", "after": "198.18.250.252"}]}
+  ],
+  "health": [{"name": "hq-branch", "loaded": true, "state": "absent"}]
+}
+```
+
+### mTLS
+
+With `mtls.enabled`, the server terminates TLS on every route and asks for a client certificate. Apply then requires a certificate verified against `client_ca_file`; read routes still accept bearer tokens alone. If mTLS is disabled, startup logs `apply path uses bearer token only because mTLS is disabled`, so the weaker apply path is never silent.
+
+### GitHub webhook
+
+`POST /v1/webhooks/github` verifies `X-Hub-Signature-256` as HMAC-SHA256 over the raw body with `webhook.secret` or the named environment variable. Without a configured secret the endpoint returns `503`; with a bad or missing signature it returns `401`. It accepts `X-GitHub-Event: pull_request` for the `opened`, `synchronize`, `reopened`, and `ready_for_review` actions, reads `intent_in_repo` from the PR head commit with `git show`, and returns a plan. Other deliveries return `202`. The webhook cannot apply, and its plan id is informational rather than registered for apply.
+
+```sh
+BODY='{"action":"opened","number":7,"pull_request":{"head":{"sha":"'"$SHA"'"}},"repository":{"full_name":"org/repo"}}'
+SIG="sha256=$(printf %s "$BODY" | openssl dgst -sha256 -hmac "$SIMPUL_WEBHOOK_SECRET" -r | cut -d' ' -f1)"
+curl -sS -X POST http://127.0.0.1:8080/v1/webhooks/github \
+  -H "X-GitHub-Event: pull_request" \
+  -H "X-Hub-Signature-256: $SIG" \
+  -H 'Content-Type: application/json' \
+  --data "$BODY"
+```
+
+### Secrets
+
+No API response contains a secret value. Intent responses carry `psk_ref` references such as `env:SIMPUL_PSK_HQ_BRANCH`; plan responses carry only short 12-character value hashes under `secret_hashes`, matching plan output. Error bodies are generic for device and credential failures.
+
 ## Audit
 
-Every apply writes a row to `audit_log`: who (`actor`), when (`at`), the `plan_id`, the diff `summary`, the operator's `reason`, and the `result` (`applied`, `noop`, or `failed: ...`). A no-op apply is still audited.
+Every apply writes a row to `audit_log`: who (`actor`), when (`at`), the `plan_id`, the diff `summary`, the operator's `reason`, and the `result` (`applied`, `noop`, or `failed: ...`). A no-op apply is still audited. An apply through the HTTP API uses the token **name** as `actor`, so the audit row names the credential rather than a person.
 
 Every reconcile round also writes one row with action `reconcile`, the round's `plan_id` (the applied baseline's plan id, empty when there is no baseline), a `summary` of the drift or repair diff, a generated `reason`, and a `result`: `clean`, `drift`, `no-baseline`, `failed: ...`, or the repair pair. An automatic repair first writes the row with result `repairing` and the reason `reconcile: daemon has no loaded state`, because the reason must exist before the device is written; after the apply it finalizes the same row to `repaired` or `failed: ...`. If the initial row cannot be written, the repair is refused. This leaves a trace even when the process dies during the apply.
 
@@ -238,7 +378,7 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - **P0 (done):** intent model, validation, selector resolution, policy rules, initial schema, driver contract, `validate`.
 - **P1 (done):** strongSwan renderer, strongSwan driver, `plan`/`apply`/`observe`, audit log, live Docker verification.
 - **P2 (done):** device snapshots, `drift` against the last applied plan, secret fingerprints, direct-vici health.
-- **P3 (in progress):** automatic `reconcile` with a narrow repair policy and an audit trace, snapshot retention on observe and through `prune`. Still to come: the HTTP API and the panel.
+- **P3 (in progress):** automatic `reconcile` with a narrow repair policy and an audit trace, snapshot retention on observe and through `prune`, and the HTTP API with scoped bearer tokens, optional apply mTLS, and a GitHub PR webhook. Still to come: the panel and metrics.
 
 ## Known limitations
 
@@ -253,4 +393,8 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - A secret whose value changes in the environment, with an unchanged intent, produces a plan diff only while a baseline exists from a prior apply. The value itself is never stored; only its SHA-256 hash is kept for comparison.
 - Retention is per device and only applies to `device_snapshots`. Other history, including the audit log and `applied_plans`, is never pruned.
 - `Health` needs read access to charon's vici socket (`--vici-socket`, default `/run/charon.vici`). A container or non-root user without access reports `daemon: unavailable`; drift and reconcile then exit non-zero, and reconcile never repairs without health.
+- One `serve` process serves one intent and one device. Tokens are static configuration; there is no token rotation endpoint or rate limiting. Applying needs the same credential environment variables as the CLI, because the driver resolves secret references at apply time.
+- Issued API plan ids live in memory for 15 minutes. A restart invalidates them, and an apply after a restart gets `404`, even for a plan that was valid before. The API plan id binds desired and observed state; the applied-plan baseline stores that API id.
+- The GitHub webhook needs `git` and a local repository checkout at `webhook.repo`; it reads `intent_in_repo` at the PR head commit but never checks out the tree. It only accepts the listed pull_request actions and cannot apply.
+- mTLS gates the apply route; read routes still rely on bearer tokens. When mTLS is disabled the apply route is token-only and says so at startup. There is no panel, metrics endpoint, or OpenAPI document yet.
 - The Docker integration peers use strongSwan's kernel-netlink backend, so the host kernel must support ESP (`esp4` loaded or built in). The test no longer needs `/dev/net/tun`.

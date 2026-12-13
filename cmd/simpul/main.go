@@ -52,6 +52,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runReconcile(args[1:], stdout, stderr)
 	case "prune":
 		return runPrune(args[1:], stdout, stderr)
+	case "serve":
+		return runServe(args[1:], stdout, stderr)
 	case "version":
 		return runVersion(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
@@ -75,6 +77,7 @@ usage:
   simpul drift                              compare the device with the last applied plan
   simpul reconcile [--once] [--apply]       loop observe and drift; repair a daemon with no loaded state
   simpul prune                              delete old snapshots for one device
+  simpul serve                              serve the HTTP API
   simpul version                            print the tool version
 
 device flags for plan, apply, observe, drift, reconcile, and prune:
@@ -92,6 +95,10 @@ reconcile flags:
   --once               run one round and exit
   --apply              repair automatically when the daemon has no loaded state (default off)
   --interval DURATION  wait between rounds when not --once (default 30s)
+
+serve flags:
+  --config PATH        serve configuration (default simpul-serve.yaml)
+  --listen ADDR        override the listen address
 
 apply flags:
   --reason TEXT        required; why this apply is happening
@@ -659,30 +666,9 @@ func runDrift(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// healthDeviations reports loaded-connection differences, which are daemon
-// state loss or out-of-band loads that the managed file cannot show. An SA
-// that is merely down is not a deviation: trap policies establish on traffic,
-// so a loaded connection with no SA is the normal idle state.
+// healthDeviations keeps the CLI's existing name for the shared driver helper.
 func healthDeviations(applied driver.Config, health driver.Health) []string {
-	expected := make(map[string]struct{}, len(applied.Connections))
-	for _, connection := range applied.Connections {
-		expected[connection.Name] = struct{}{}
-	}
-	observed := health.ByName()
-
-	var deviations []string
-	for _, connection := range applied.Connections {
-		entry, found := observed[connection.Name]
-		if !found || !entry.Loaded {
-			deviations = append(deviations, fmt.Sprintf("connection %s is not loaded by the daemon", connection.Name))
-		}
-	}
-	for _, entry := range health.Connections {
-		if _, found := expected[entry.Name]; !found {
-			deviations = append(deviations, fmt.Sprintf("connection %s exists on the daemon but is not in the last applied plan", entry.Name))
-		}
-	}
-	return deviations
+	return driver.HealthDeviations(applied, health)
 }
 
 func newDriver(flags deviceFlags) *strongswan.Driver {

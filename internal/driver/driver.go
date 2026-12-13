@@ -136,9 +136,13 @@ type Change struct {
 // Diff is a plan: the changes that turn observed state into desired state,
 // plus the desired state Apply needs to write.
 type Diff struct {
-	PlanID  string
-	Device  Device
-	Changes []Change
+	PlanID string
+	// ObservedID identifies what the device reported when this diff was
+	// planned. PlanID stays tied to the desired config; ObservedID changes
+	// when the device drifts, so a caller can bind a plan to both.
+	ObservedID string
+	Device     Device
+	Changes    []Change
 
 	// SecretFingerprint maps each secret name to a hash of its resolved value.
 	// It carries no value, only enough to notice a credential rotation that
@@ -202,7 +206,11 @@ type ApplyOpts struct {
 
 // Compare returns the diff that turns observed into want.
 func Compare(observed, want Config) Diff {
-	diff := Diff{PlanID: Fingerprint(want), want: cloneConfig(want)}
+	diff := Diff{
+		PlanID:     Fingerprint(want),
+		ObservedID: Fingerprint(observed),
+		want:       cloneConfig(want),
+	}
 
 	observedConns := connectionsByName(observed.Connections)
 	wantConns := connectionsByName(want.Connections)

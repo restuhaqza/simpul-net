@@ -1,10 +1,16 @@
 package strongswan
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -520,6 +526,165 @@ func TestIntegrationDockerTunnel(t *testing.T) {
 		t.Fatalf("the applied plan changed across pruning: %q -> %q", planBefore, planAfter)
 	}
 	t.Logf("retention: seeded=%d after prune=%d; applied plan %s survived", seeded, pruned, planBefore)
+
+	// --- HTTP API proof ---------------------------------------------------
+	//
+	// Run the real serve binary against this device and read drift through
+	// the API. An out-of-band file change must show as drift without moving
+	// the applied-plan baseline.
+	apiPort, err := freePort()
+	if err != nil {
+		t.Fatalf("find a port for simpul serve: %v", err)
+	}
+	tokenHash := func(token string) string {
+		sum := sha256.Sum256([]byte(token))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	serveConfig := filepath.Join(dirA, "serve.yaml")
+	serveYAML := fmt.Sprintf(`listen: "127.0.0.1:%s"
+intent: %s
+device: %s
+swanctl_config: %s
+swanctl_bin: %s
+vici_socket: %s
+db: %s
+tokens:
+  - name: integration-reader
+    scope: read
+    hash: %s
+  - name: integration-apply
+    scope: apply
+    hash: %s
+`, apiPort, intentA, peerA, pathA, wrapper, socketPath, dbPath,
+		tokenHash("integration-read-token"), tokenHash("integration-apply-token"))
+	if err := os.WriteFile(serveConfig, []byte(serveYAML), 0o600); err != nil {
+		t.Fatalf("write serve config: %v", err)
+	}
+
+	var serveLog bytes.Buffer
+	serve := exec.CommandContext(ctx, binary, "serve", "--config", serveConfig)
+	serve.Env = append(os.Environ(), secretName+"="+secretValue)
+	serve.Stdout = &serveLog
+	serve.Stderr = &serveLog
+	if err := serve.Start(); err != nil {
+		t.Fatalf("start simpul serve: %v", err)
+	}
+	t.Cleanup(func() {
+		serve.Process.Kill()
+		serve.Wait()
+	})
+	baseURL := "http://127.0.0.1:" + apiPort
+	waitFor(t, "simpul serve readiness", func() error {
+		response, err := http.Get(baseURL + "/readyz")
+		if err != nil {
+			return err
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			return fmt.Errorf("readiness = %d", response.StatusCode)
+		}
+		return nil
+	})
+	if !strings.Contains(serveLog.String(), "apply path uses bearer token only because mTLS is disabled") {
+		t.Fatalf("startup should say the apply path has no mTLS:\n%s", serveLog.String())
+	}
+
+	apiCall := func(method, path, token string, body any) (int, []byte) {
+		t.Helper()
+		var reader *bytes.Reader
+		if body == nil {
+			reader = bytes.NewReader(nil)
+		} else {
+			encoded, err := json.Marshal(body)
+			if err != nil {
+				t.Fatalf("marshal API body: %v", err)
+			}
+			reader = bytes.NewReader(encoded)
+		}
+		request, err := http.NewRequestWithContext(ctx, method, baseURL+path, reader)
+		if err != nil {
+			t.Fatalf("build API request: %v", err)
+		}
+		request.Header.Set("Authorization", "Bearer "+token)
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatalf("API %s %s: %v", method, path, err)
+		}
+		defer response.Body.Close()
+		payload := new(bytes.Buffer)
+		if _, err := payload.ReadFrom(response.Body); err != nil {
+			t.Fatalf("read API response: %v", err)
+		}
+		return response.StatusCode, payload.Bytes()
+	}
+
+	baseline := appliedPlanID(t, ctx, dbPath, peerA)
+	code, body := apiCall(http.MethodGet, "/v1/drift", "integration-read-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("API drift = %d: %s", code, body)
+	}
+	var drift struct {
+		Baseline bool   `json:"baseline"`
+		Drift    bool   `json:"drift"`
+		PlanID   string `json:"plan_id"`
+	}
+	if err := json.Unmarshal(body, &drift); err != nil {
+		t.Fatalf("decode API drift: %v", err)
+	}
+	if !drift.Baseline || drift.Drift || drift.PlanID != baseline {
+		t.Fatalf("API drift before the change = %+v, baseline %s", drift, baseline)
+	}
+
+	// Change the managed file behind the API's back.
+	apiManaged, err := os.ReadFile(pathA)
+	if err != nil {
+		t.Fatalf("read managed config: %v", err)
+	}
+	apiEdited := strings.Replace(string(apiManaged), addrB, "198.18.250.252", 1)
+	if apiEdited == string(apiManaged) {
+		t.Fatal("test did not change the managed config")
+	}
+	if err := os.WriteFile(pathA, []byte(apiEdited), 0o600); err != nil {
+		t.Fatalf("write changed config: %v", err)
+	}
+
+	code, body = apiCall(http.MethodGet, "/v1/drift", "integration-read-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("API drift after change = %d: %s", code, body)
+	}
+	if err := json.Unmarshal(body, &drift); err != nil {
+		t.Fatalf("decode API drift: %v", err)
+	}
+	if !drift.Drift || drift.PlanID != baseline {
+		t.Fatalf("API drift after the change = %+v, baseline %s", drift, baseline)
+	}
+	if !strings.Contains(string(body), `"kind":"update"`) ||
+		!strings.Contains(string(body), `"object":"connection hq-branch"`) {
+		t.Fatalf("API drift should describe the edited connection: %s", body)
+	}
+
+	// A plan through the API sees the same drift but must not move the
+	// baseline; only an apply does.
+	code, body = apiCall(http.MethodPost, "/v1/plan", "integration-read-token", nil)
+	if code != http.StatusOK {
+		t.Fatalf("API plan = %d: %s", code, body)
+	}
+	if !strings.Contains(string(body), `"kind":"update"`) ||
+		!strings.Contains(string(body), `"object":"connection hq-branch"`) {
+		t.Fatalf("API plan should describe the drift: %s", body)
+	}
+	if got := appliedPlanID(t, ctx, dbPath, peerA); got != baseline {
+		t.Fatalf("planning or reading drift moved the baseline: %s -> %s", baseline, got)
+	}
+
+	if err := os.WriteFile(pathA, apiManaged, 0o600); err != nil {
+		t.Fatalf("restore managed config: %v", err)
+	}
+	code, body = apiCall(http.MethodGet, "/v1/drift", "integration-read-token", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"drift":false`) {
+		t.Fatalf("API drift after restore = %d: %s", code, body)
+	}
+	t.Logf("API drift proof: baseline %s stayed in place while file drift was detected and cleared", baseline)
 }
 
 const integrationImage = "simpul-strongswan-integration:latest"
@@ -704,6 +869,16 @@ func execCLI(t *testing.T, ctx context.Context, binary, envKV string, args ...st
 }
 
 // writeSwanctlWrapper makes the CLI's swanctl calls run inside the peer.
+func freePort() (string, error) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	defer listener.Close()
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	return port, err
+}
+
 func writeSwanctlWrapper(t *testing.T, container string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "swanctl")

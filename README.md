@@ -1,6 +1,6 @@
 # simpul
 
-Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 added device snapshots, `drift`, secret fingerprints, and daemon health; P3 adds an automatic `reconcile` loop and snapshot retention.
+Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 added device snapshots, `drift`, secret fingerprints, and daemon health; P3 adds an automatic `reconcile` loop, snapshot retention, and an HTTP API with scoped bearer tokens, optional apply mTLS, and a GitHub PR webhook.
 
 ## Build and test
 
@@ -29,6 +29,7 @@ simpul observe --config ./swanctl.conf                   # read the device, prin
 simpul drift --config ./swanctl.conf                     # compare with the last applied plan
 simpul reconcile --once --apply --config ./swanctl.conf  # observe/drift, repair only a lost daemon state
 simpul prune --keep 50 --max-age 720h                    # delete old snapshots for one device
+simpul serve --config simpul-serve.yaml                  # serve the HTTP API
 simpul version
 ```
 
@@ -83,10 +84,69 @@ The repair reloads the applied config and its credentials through the driver, no
 
 Snapshots no longer grow without bound. `observe` applies retention after every snapshot, and `simpul prune` applies it on demand, both with `--keep N` (default 100 per device, 0 keeps all) and `--max-age DURATION` (default 720h, 0 disables). Negative values are rejected. Retention deletes only rows in `device_snapshots`; the applied-plan baseline in `applied_plans` survives every prune, which the tests check explicitly.
 
+## HTTP API
+
+`simpul serve --config simpul-serve.yaml` serves one intent and one device. Tokens are configured as SHA-256 hashes, never plaintext:
+
+```yaml
+listen: "127.0.0.1:8080"
+intent: /etc/simpul/intent.yaml
+device: hq-fw-01
+swanctl_config: /etc/swanctl/swanctl.conf
+swanctl_bin: swanctl
+vici_socket: /run/charon.vici
+db: /var/lib/simpul/simpul.db
+tokens:
+  - name: dashboard
+    scope: read
+    hash: sha256:6f...            # printf %s "$TOKEN" | sha256sum
+  - name: ci-apply
+    scope: apply
+    hash: sha256:91...
+    expires_at: 2027-01-01T00:00:00Z
+mtls:
+  enabled: true
+  cert_file: /etc/simpul/server.crt
+  key_file: /etc/simpul/server.key
+  client_ca_file: /etc/simpul/client-ca.crt
+webhook:
+  secret_env: SIMPUL_WEBHOOK_SECRET
+  repo: /srv/simpul
+  intent_in_repo: intent.yaml
+```
+
+`read` tokens can call intent, plan, drift, and group members. `apply` tokens can do those too, and only they may call apply; a read token gets `403`. Missing, unknown, and expired tokens get the same `401` body, so an error cannot reveal whether a token exists. The apply route additionally requires a verified client certificate when mTLS is enabled; when it is disabled, startup logs that apply is token-only.
+
+`POST /v1/plan` returns a plan id that binds the desired config and the observed device state. `POST /v1/apply` requires that id and a non-empty reason. An unknown id is `404`; an id whose device or intent changed is `409`. A successful API apply writes the token name as the audit actor, the plan id, the diff summary, the reason, and `applied` or `noop`, then stores the baseline.
+
+```sh
+TOKEN=... # the plaintext bearer token
+AUTH="Authorization: Bearer $TOKEN"
+BASE=http://127.0.0.1:8080
+
+curl -sS $BASE/healthz
+curl -sS $BASE/readyz
+curl -sS $BASE/v1/intent -H "$AUTH"
+curl -sS -X POST $BASE/v1/plan -H "$AUTH"
+curl -sS -X POST $BASE/v1/apply -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"plan_id":"2d5005db2f646cf0","reason":"ticket OPS-42"}'
+curl -sS $BASE/v1/drift -H "$AUTH"
+curl -sS $BASE/v1/groups/hq-prod/members -H "$AUTH"
+
+BODY='{"action":"opened","number":7,"pull_request":{"head":{"sha":"'"$SHA"'"}},"repository":{"full_name":"org/repo"}}'
+SIG="sha256=$(printf %s "$BODY" | openssl dgst -sha256 -hmac "$SIMPUL_WEBHOOK_SECRET" -r | cut -d' ' -f1)"
+curl -sS -X POST $BASE/v1/webhooks/github \
+  -H "X-GitHub-Event: pull_request" \
+  -H "X-Hub-Signature-256: $SIG" \
+  -H 'Content-Type: application/json' --data "$BODY"
+```
+
+The webhook requires a valid HMAC signature; without one it returns `401`, and without a configured secret it returns `503`. It plans the intent stored at the PR head commit (`git show <sha>:<intent_in_repo>`) and never applies. No API response contains a secret value: intent responses carry `psk_ref` references, and plan responses carry only short 12-character value hashes under `secret_hashes`.
+
 ## Layout
 
 ```
-cmd/simpul                   CLI: validate, plan, apply, observe, drift, reconcile, prune, version
+cmd/simpul                   CLI: validate, plan, apply, observe, drift, reconcile, prune, serve, version
 internal/intent              intent types, YAML loader, cross-reference checks
 internal/resolve             group selector language and prefix resolution
 internal/policy              built-in rules that need no device
@@ -94,7 +154,7 @@ internal/render              intent to swanctl.conf, with golden-file tests
 internal/driver              Driver contract, structural diff, health types, fake driver
 internal/driver/strongswan   swanctl.conf parser, vici client, secret fingerprint, integration test
 internal/store               SQLite schema, migrations, audit, snapshots, retention, applied plans
-internal/api                 HTTP API skeleton (TODO)
+internal/api                 HTTP API, token scopes, mTLS, GitHub webhook
 internal/audit               audit event types (TODO)
 testdata                     intent examples, render goldens, resolution golden
 internal/driver/strongswan/testdata/docker  strongSwan image and intents for the opt-in test

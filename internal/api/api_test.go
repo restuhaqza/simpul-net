@@ -1,0 +1,492 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/restuhaqza/simpul-net/internal/driver"
+)
+
+const testIntent = "../../testdata/intent.yaml"
+
+type testAPI struct {
+	server *Server
+	fake   *driver.Fake
+	config Config
+}
+
+func newTestAPI(t *testing.T) testAPI {
+	t.Helper()
+	t.Setenv("SIMPUL_PSK_HQ_BRANCH", "test-primary-secret")
+	t.Setenv("SIMPUL_PSK_HQ_BACKUP", "test-backup-secret")
+
+	cfg := Config{
+		Intent: testIntent,
+		Device: "hq-fw",
+		DB:     filepath.Join(t.TempDir(), "simpul.db"),
+		Tokens: []Token{
+			{Name: "dashboard", Scope: ScopeRead, Hash: HashToken("read-token")},
+			{Name: "ci-apply", Scope: ScopeApply, Hash: HashToken("apply-token")},
+			{Name: "expired", Scope: ScopeApply, Hash: HashToken("expired-token"), ExpiresAt: time.Now().Add(-time.Hour)},
+		},
+	}
+	server, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	fake := driver.NewFake(driver.Config{})
+	server.device = fake
+	t.Cleanup(func() { server.Close() })
+	return testAPI{server: server, fake: fake, config: cfg}
+}
+
+func (a testAPI) request(t *testing.T, method, path, token string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader *bytes.Reader
+	if body == nil {
+		reader = bytes.NewReader(nil)
+	} else if raw, ok := body.([]byte); ok {
+		reader = bytes.NewReader(raw)
+	} else {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		reader = bytes.NewReader(encoded)
+	}
+	request := httptest.NewRequest(method, path, reader)
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	recorder := httptest.NewRecorder()
+	a.server.Handler().ServeHTTP(recorder, request)
+	return recorder
+}
+
+func decode(t *testing.T, recorder *httptest.ResponseRecorder, dst any) {
+	t.Helper()
+	if err := json.Unmarshal(recorder.Body.Bytes(), dst); err != nil {
+		t.Fatalf("decode response %d %q: %v", recorder.Code, recorder.Body.String(), err)
+	}
+}
+
+func TestAuthorizationMatrix(t *testing.T) {
+	a := newTestAPI(t)
+
+	unauthorized := []*httptest.ResponseRecorder{
+		a.request(t, http.MethodGet, "/v1/intent", "", nil),
+		a.request(t, http.MethodGet, "/v1/intent", "unknown-token", nil),
+		a.request(t, http.MethodGet, "/v1/intent", "expired-token", nil),
+	}
+	for _, recorder := range unauthorized {
+		if recorder.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401: %s", recorder.Code, recorder.Body.String())
+		}
+	}
+	if unauthorized[0].Body.String() != unauthorized[1].Body.String() ||
+		unauthorized[0].Body.String() != unauthorized[2].Body.String() {
+		t.Fatalf("401 responses must not reveal whether a token exists:\nmissing: %s\nunknown: %s\nexpired: %s",
+			unauthorized[0].Body.String(), unauthorized[1].Body.String(), unauthorized[2].Body.String())
+	}
+
+	if recorder := a.request(t, http.MethodGet, "/v1/intent", "read-token", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("read token on intent = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := a.request(t, http.MethodPost, "/v1/plan", "apply-token", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("apply token on plan = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+
+	// A read token may never apply, even if the request is otherwise valid.
+	recorder := a.request(t, http.MethodPost, "/v1/apply", "read-token", applyRequest{PlanID: "anything", Reason: "nope"})
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("read token on apply = %d, want 403: %s", recorder.Code, recorder.Body.String())
+	}
+	if applied := a.fake.Applied(); len(applied) != 0 {
+		t.Fatalf("a read token must not write to the device, applied %d diffs", len(applied))
+	}
+
+	// With mTLS enabled, apply without a verified client certificate is
+	// refused even for an apply token.
+	a.server.cfg.MTLS.Enabled = true
+	recorder = a.request(t, http.MethodPost, "/v1/apply", "apply-token", applyRequest{PlanID: "anything", Reason: "nope"})
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("apply without client certificate = %d, want 403: %s", recorder.Code, recorder.Body.String())
+	}
+	a.server.cfg.MTLS.Enabled = false
+}
+
+func TestApplyValidation(t *testing.T) {
+	a := newTestAPI(t)
+
+	recorder := a.request(t, http.MethodPost, "/v1/apply", "apply-token", map[string]string{"reason": "missing plan"})
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("missing plan_id = %d, want 400: %s", recorder.Code, recorder.Body.String())
+	}
+
+	recorder = a.request(t, http.MethodPost, "/v1/apply", "apply-token", applyRequest{PlanID: "0123456789abcdef"})
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("missing reason = %d, want 400: %s", recorder.Code, recorder.Body.String())
+	}
+
+	recorder = a.request(t, http.MethodPost, "/v1/apply", "apply-token", applyRequest{PlanID: "does-not-exist", Reason: "unknown plan"})
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("unknown plan = %d, want 404: %s", recorder.Code, recorder.Body.String())
+	}
+
+	planned := a.request(t, http.MethodPost, "/v1/plan", "read-token", nil)
+	if planned.Code != http.StatusOK {
+		t.Fatalf("plan = %d: %s", planned.Code, planned.Body.String())
+	}
+	var plan planResponse
+	decode(t, planned, &plan)
+	if plan.PlanID == "" || len(plan.Changes) == 0 {
+		t.Fatalf("plan should carry an id and changes: %+v", plan)
+	}
+
+	// Move the device after the plan was issued. The same plan id is now
+	// stale and must be refused with a conflict.
+	other := driver.Config{Connections: []driver.Connection{{Name: "other"}}}
+	diff, err := a.fake.Plan(context.Background(), driver.Device{Name: "hq-fw"}, other)
+	if err != nil {
+		t.Fatalf("plan other: %v", err)
+	}
+	if err := a.fake.Apply(context.Background(), driver.Device{Name: "hq-fw"}, diff, driver.ApplyOpts{}); err != nil {
+		t.Fatalf("apply other: %v", err)
+	}
+	recorder = a.request(t, http.MethodPost, "/v1/apply", "apply-token", applyRequest{PlanID: plan.PlanID, Reason: "stale plan"})
+	if recorder.Code != http.StatusConflict {
+		t.Fatalf("stale plan = %d, want 409: %s", recorder.Code, recorder.Body.String())
+	}
+
+	// None of the rejected requests wrote an audit row.
+	var count int
+	if err := a.server.store.DB().QueryRow(`SELECT COUNT(*) FROM audit_log`).Scan(&count); err != nil {
+		t.Fatalf("count audit: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("rejected applies must not audit, got %d rows", count)
+	}
+}
+
+func TestApplyAuditsTokenIdentityAndBaseline(t *testing.T) {
+	a := newTestAPI(t)
+
+	planned := a.request(t, http.MethodPost, "/v1/plan", "read-token", nil)
+	var plan planResponse
+	decode(t, planned, &plan)
+
+	recorder := a.request(t, http.MethodPost, "/v1/apply", "apply-token", applyRequest{
+		PlanID: plan.PlanID,
+		Reason: "roll out reviewed plan",
+	})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("apply = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	var applied applyResponse
+	decode(t, recorder, &applied)
+	if applied.Result != "applied" || applied.PlanID != plan.PlanID || applied.AuditID == 0 {
+		t.Fatalf("unexpected apply response: %+v", applied)
+	}
+	if strings.Contains(recorder.Body.String(), "test-primary-secret") ||
+		strings.Contains(recorder.Body.String(), "test-backup-secret") {
+		t.Fatalf("apply response leaked a secret value: %s", recorder.Body.String())
+	}
+
+	var actor, planID, reason, result string
+	if err := a.server.store.DB().QueryRow(`
+		SELECT actor, plan_id, reason, result FROM audit_log ORDER BY id DESC LIMIT 1`).
+		Scan(&actor, &planID, &reason, &result); err != nil {
+		t.Fatalf("read audit row: %v", err)
+	}
+	if actor != "ci-apply" {
+		t.Fatalf("audit actor = %q, want the apply token name", actor)
+	}
+	if planID != plan.PlanID || reason != "roll out reviewed plan" || result != "applied" {
+		t.Fatalf("audit row = plan %q reason %q result %q", planID, reason, result)
+	}
+	t.Logf("API audit row: actor=%s plan_id=%s reason=%q result=%s", actor, planID, reason, result)
+
+	baseline, found, err := a.server.store.LastAppliedPlan(context.Background(), "hq-fw")
+	if err != nil || !found {
+		t.Fatalf("baseline: found=%v err=%v", found, err)
+	}
+	if baseline.PlanID != plan.PlanID {
+		t.Fatalf("baseline plan id = %q, want %q", baseline.PlanID, plan.PlanID)
+	}
+	if len(baseline.Config.Connections) != 2 {
+		t.Fatalf("baseline config has %d connections, want 2", len(baseline.Config.Connections))
+	}
+
+	// The device now matches the plan, so a fresh plan is empty and applying
+	// it is a noop.
+	fresh := a.request(t, http.MethodPost, "/v1/plan", "read-token", nil)
+	var next planResponse
+	decode(t, fresh, &next)
+	if next.Summary != "no changes" {
+		t.Fatalf("fresh plan after apply = %q, want no changes", next.Summary)
+	}
+	noop := a.request(t, http.MethodPost, "/v1/apply", "apply-token", applyRequest{PlanID: next.PlanID, Reason: "confirm"})
+	if noop.Code != http.StatusOK {
+		t.Fatalf("noop apply = %d: %s", noop.Code, noop.Body.String())
+	}
+	var noopResult applyResponse
+	decode(t, noop, &noopResult)
+	if noopResult.Result != "noop" {
+		t.Fatalf("noop result = %q", noopResult.Result)
+	}
+}
+
+func TestResponsesNeverContainSecretValues(t *testing.T) {
+	a := newTestAPI(t)
+	t.Setenv("SIMPUL_PSK_HQ_BRANCH", "super-secret-psk-value")
+
+	responses := []*httptest.ResponseRecorder{
+		a.request(t, http.MethodGet, "/v1/intent", "read-token", nil),
+		a.request(t, http.MethodPost, "/v1/plan", "read-token", nil),
+		a.request(t, http.MethodGet, "/v1/drift", "read-token", nil),
+		a.request(t, http.MethodGet, "/v1/groups/hq-prod/members", "read-token", nil),
+	}
+	for _, recorder := range responses {
+		if strings.Contains(recorder.Body.String(), "super-secret-psk-value") {
+			t.Fatalf("response leaked the secret value: %s", recorder.Body.String())
+		}
+	}
+}
+
+func TestPlanResponseUsesShortSecretHashes(t *testing.T) {
+	t.Setenv("SIMPUL_PSK_HQ_BRANCH", "primary-hash-test")
+	t.Setenv("SIMPUL_PSK_HQ_BACKUP", "backup-hash-test")
+
+	dir := t.TempDir()
+	cfg := Config{
+		Intent:        testIntent,
+		Device:        "hq-fw",
+		SwanctlConfig: filepath.Join(dir, "swanctl.conf"),
+		DB:            filepath.Join(dir, "simpul.db"),
+		Tokens:        []Token{{Name: "reader", Scope: ScopeRead, Hash: HashToken("read-token")}},
+	}
+	server, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { server.Close() })
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/plan", nil)
+	request.Header.Set("Authorization", "Bearer read-token")
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("plan = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	var plan planResponse
+	decode(t, recorder, &plan)
+	if len(plan.SecretHashes) != 2 {
+		t.Fatalf("secret_hashes = %v, want two entries", plan.SecretHashes)
+	}
+	for name, hash := range plan.SecretHashes {
+		if len(hash) != 12 {
+			t.Fatalf("secret hash for %s = %q, want 12 characters", name, hash)
+		}
+	}
+	if strings.Contains(recorder.Body.String(), "primary-hash-test") {
+		t.Fatal("plan response leaked a secret value")
+	}
+}
+
+func TestConfigRejectsPlaintextToken(t *testing.T) {
+	cfg := Config{
+		Intent: "intent.yaml",
+		Tokens: []Token{{Name: "bad", Scope: ScopeRead, Hash: "plaintext-token"}},
+	}
+	cfg = cfg.withDefaults()
+	if err := cfg.validate(); err == nil {
+		t.Fatal("a plaintext token hash must be rejected")
+	}
+}
+
+func TestHealthEndpoints(t *testing.T) {
+	a := newTestAPI(t)
+	if recorder := a.request(t, http.MethodGet, "/healthz", "", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("liveness = %d", recorder.Code)
+	}
+	if recorder := a.request(t, http.MethodGet, "/readyz", "", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("readiness = %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestDriftWithoutBaseline(t *testing.T) {
+	a := newTestAPI(t)
+	recorder := a.request(t, http.MethodGet, "/v1/drift", "read-token", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("drift = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	var drift driftResponse
+	decode(t, recorder, &drift)
+	if drift.Baseline || drift.Drift {
+		t.Fatalf("drift without a baseline = %+v", drift)
+	}
+}
+
+func TestDriftAfterApplyIsClean(t *testing.T) {
+	a := newTestAPI(t)
+	planned := a.request(t, http.MethodPost, "/v1/plan", "read-token", nil)
+	var plan planResponse
+	decode(t, planned, &plan)
+	if recorder := a.request(t, http.MethodPost, "/v1/apply", "apply-token", applyRequest{PlanID: plan.PlanID, Reason: "seed"}); recorder.Code != http.StatusOK {
+		t.Fatalf("apply = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	recorder := a.request(t, http.MethodGet, "/v1/drift", "read-token", nil)
+	var drift driftResponse
+	decode(t, recorder, &drift)
+	if !drift.Baseline || drift.Drift || !drift.ConfigMatches {
+		t.Fatalf("drift after apply = %+v", drift)
+	}
+}
+
+func TestWebhookSignatureAndCommitPlan(t *testing.T) {
+	secret := "webhook-test-secret"
+	repo, sha := testRepo(t)
+	cfg := Config{
+		Intent: filepath.Join(t.TempDir(), "missing.yaml"),
+		Device: "hq-fw",
+		DB:     filepath.Join(t.TempDir(), "simpul.db"),
+		Tokens: []Token{{Name: "reader", Scope: ScopeRead, Hash: HashToken("read-token")}},
+		Webhook: WebhookConfig{
+			Secret:       secret,
+			Repo:         repo,
+			IntentInRepo: "intent.yaml",
+		},
+	}
+	server, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { server.Close() })
+	server.device = driver.NewFake(driver.Config{})
+
+	body, err := json.Marshal(map[string]any{
+		"action": "opened",
+		"number": 7,
+		"pull_request": map[string]any{
+			"head": map[string]any{"sha": sha, "ref": "feature/api"},
+		},
+		"repository": map[string]any{"full_name": "restuhaqza/simpul-net"},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	send := func(event, signature string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/v1/webhooks/github", bytes.NewReader(body))
+		request.Header.Set("X-GitHub-Event", event)
+		request.Header.Set("X-Hub-Signature-256", signature)
+		recorder := httptest.NewRecorder()
+		server.Handler().ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	if recorder := send("pull_request", "sha256=deadbeef"); recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("bad signature = %d, want 401: %s", recorder.Code, recorder.Body.String())
+	}
+	signature := signWebhook(body, secret)
+	if recorder := send("issues", signature); recorder.Code != http.StatusAccepted {
+		t.Fatalf("non-PR event = %d, want 202: %s", recorder.Code, recorder.Body.String())
+	}
+
+	recorder := send("pull_request", signature)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("webhook = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	var response webhookResponse
+	decode(t, recorder, &response)
+	if response.Status != "planned" || response.Commit != sha || response.PullRequest != 7 {
+		t.Fatalf("unexpected webhook response: %+v", response)
+	}
+	if response.Plan.PlanID == "" || len(response.Plan.Changes) == 0 {
+		t.Fatalf("webhook plan should carry an id and changes: %+v", response.Plan)
+	}
+	if !strings.Contains(recorder.Body.String(), "add connection hq-branch-primary") {
+		t.Fatalf("webhook plan should describe the PR commit intent: %s", recorder.Body.String())
+	}
+	if strings.Contains(recorder.Body.String(), "test-primary-secret") {
+		t.Fatal("webhook response leaked a secret value")
+	}
+}
+
+func testRepo(t *testing.T) (string, string) {
+	t.Helper()
+	repo := t.TempDir()
+	data, err := os.ReadFile(testIntent)
+	if err != nil {
+		t.Fatalf("read intent: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "intent.yaml"), data, 0o644); err != nil {
+		t.Fatalf("write repo intent: %v", err)
+	}
+	runGit(t, repo, "init", "-q")
+	runGit(t, repo, "add", "intent.yaml")
+	runGit(t, repo, "-c", "user.name=Simpul Test", "-c", "user.email=test@example.invalid",
+		"commit", "-q", "-m", "intent")
+	sha := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+	return repo, sha
+}
+
+func runGit(t *testing.T, repo string, args ...string) string {
+	t.Helper()
+	command := exec.Command("git", append([]string{"-C", repo}, args...)...)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, output)
+	}
+	return string(output)
+}
+
+func signWebhook(body []byte, secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestLoadConfigParsesTokenHashAndExpiry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "serve.yaml")
+	content := `
+listen: "127.0.0.1:0"
+intent: intent.yaml
+device: hq-fw
+tokens:
+  - name: reader
+    scope: read
+    hash: ` + HashToken("read-token") + `
+    expires_at: 2027-01-02T03:04:05Z
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	cfg = cfg.withDefaults()
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	if len(cfg.Tokens) != 1 || cfg.Tokens[0].Name != "reader" {
+		t.Fatalf("tokens = %+v", cfg.Tokens)
+	}
+	want := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	if !cfg.Tokens[0].ExpiresAt.Equal(want) {
+		t.Fatalf("expires_at = %v, want %v", cfg.Tokens[0].ExpiresAt, want)
+	}
+}
