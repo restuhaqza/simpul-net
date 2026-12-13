@@ -47,7 +47,7 @@ One tunnel becomes one strongSwan connection. The first termination is the local
 
 Traffic selectors come from the prefixes of the policies bound to the tunnel: prefixes at the local termination's site become `local_ts`, prefixes at the remote site become `remote_ts`. A tunnel whose policies cover only one site, a policy that uses `any`, or a prefix at a site neither termination covers is an error. Every tunnel must have at least one policy, otherwise it would render a connection with no traffic selectors.
 
-IKE and ESP proposals default to `aes256gcm16-sha256-ecp256, aes256-sha256-modp2048` and can be overridden per tunnel. Authentication is PSK throughout: the intent stores `psk_ref: env:NAME`, and the renderer writes `secret = "%env:NAME%"`. A literal secret cannot pass rendering, so rendered files and the repository never contain one.
+IKE proposals default to `aes256gcm16-prfsha256-ecp256, aes256-sha256-modp2048` and ESP proposals to `aes256gcm16-ecp256, aes256-sha256-modp2048`; both can be overridden per tunnel. An AEAD cipher has no separate integrity algorithm, so its proposal names none: strongSwan silently drops an integrity algorithm such as `sha256` from `aes256gcm16-...` instead of rejecting the file, which would hide the mistake. Authentication is PSK throughout: the intent stores `psk_ref: env:NAME`, and the renderer writes `secret = "%env:NAME%"`. A literal secret cannot pass rendering, so rendered files and the repository never contain one.
 
 ## Driver contract
 
@@ -62,9 +62,23 @@ type Driver interface {
 
 A driver keeps no state of its own: every call starts from the device. `Plan` returns a structured diff of add, update, and delete changes with field-level before and after values, not a text diff. `Apply` consumes the diff and must be idempotent; an empty diff changes nothing.
 
-The strongSwan driver owns one `swanctl.conf`. `Read` parses that file; a missing file means the device enforces nothing yet. `Apply` renders the file, keeps the previous version as `<path>.bak`, writes atomically, runs `swanctl --load-all --file <path>`, and re-reads the file to confirm it matches the plan. If reloading fails, the previous file is restored and reloaded, and the apply reports the failure.
+The strongSwan driver owns one `swanctl.conf`. `Read` parses that file; a missing file means the device enforces nothing yet. `Apply` renders the file, keeps the previous version as `<path>.bak`, writes atomically, then loads the result with `swanctl --load-all` and re-reads the file to confirm it matches the plan. If reloading fails, the previous file is restored and reloaded, and the apply reports the failure.
+
+`Read` deliberately parses the managed file rather than `swanctl --list-conns`. A live daemon reports which connections are loaded, their addresses, authentication identities, and traffic selectors, but it does not report proposals, `start_action`, or any secret, and it normalizes values (for example, a configured `dpd_action = restart` is reported as `dpd_action = start`). Building `Observed` from that output would lose fields Simpul manages and make every plan show phantom updates, so the file stays the source of truth. The cost is that a daemon which loses its loaded state while the file stays intact is invisible until the file changes; detecting that drift is P2 work.
+
+swanctl has no syntax for environment references, so the renderer's `secret = "%env:NAME%"` is a reference only the driver understands. `Apply` resolves each reference from the environment and base64-encodes the value behind swanctl's `0s` prefix, writes that resolved copy to a mode-`0600` temporary file beside the managed file, and passes that file to `swanctl --load-all`. The temporary file is removed before `Apply` returns. The managed file and its backup keep only references. A missing or empty variable fails the apply before anything is written.
 
 Every driver ships with a fake implementation, so the plan and apply flow can be tested without a device.
+
+## Integration test
+
+`go test ./...` stays hermetic: it never builds an image or starts a daemon. The strongSwan driver has an opt-in test that runs against a real charon:
+
+```sh
+SIMPUL_DOCKER_TESTS=1 go test ./internal/driver/strongswan -run Integration -v
+```
+
+It builds two peers from `internal/driver/strongswan/testdata/docker`, connects them over a Docker bridge, loads a Simpul-rendered intent on each side, applies peer A's intent through the driver, and checks that the connection reaches the daemon, that traffic brings the tunnel to `ESTABLISHED` with an `INSTALLED` CHILD_SA carrying packets, and that a second apply writes nothing and does not reload. Prerequisites are a working Docker daemon, permission to run `NET_ADMIN` containers, and `/dev/net/tun`. The peers use strongSwan's userland `kernel-libipsec` backend because test kernels often do not build ESP in (`CONFIG_INET_ESP=n`); IKE, ESP, and swanctl still run for real. The test chooses a random `198.18.x.0/24` subnet and removes its containers and network afterwards.
 
 ## CLI
 
@@ -97,5 +111,6 @@ SQLite through `modernc.org/sqlite`, so the build stays free of CGO. Tables: `de
 ## Known limitations
 
 - Only strongSwan is implemented; rendering assumes PSK authentication and one child SA per tunnel.
-- `Read` parses the `swanctl.conf` Simpul manages. Live daemon state (`swanctl --list-conns`) is not parsed, so out-of-band changes made directly on the daemon are invisible until they reach the file.
-- Verification after apply confirms the file matches the plan and that `swanctl --load-all` succeeded; it does not prove that every SA came up.
+- `Read` parses the `swanctl.conf` Simpul manages. Live daemon state (`swanctl --list-conns`) is not parsed, so an out-of-band change or a daemon that loses its loaded state is invisible until it reaches the file. See the driver contract for why the daemon view cannot replace the file.
+- Rendered connections use `start_action = trap`, so `apply` installs a trap policy rather than establishing an SA; the SA comes up when traffic matches. Verification after apply confirms the file matches the plan and that `swanctl --load-all` succeeded, not that every SA came up. The integration test proves the tunnel reaches `ESTABLISHED` once traffic flows.
+- A secret whose value changes in the environment, with an unchanged intent, produces no plan diff, so `apply` is a no-op and does not reload the credential. Change the intent or reload credentials explicitly when rotating a value in place.

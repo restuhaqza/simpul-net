@@ -15,6 +15,13 @@ import (
 
 const intentPath = "../../testdata/intent.yaml"
 
+// setIntentSecrets provides the values the test intent's tunnels reference.
+func setIntentSecrets(t *testing.T) {
+	t.Helper()
+	t.Setenv("SIMPUL_PSK_HQ_BRANCH", "primary-secret")
+	t.Setenv("SIMPUL_PSK_HQ_BACKUP", "backup-secret")
+}
+
 // writeSwanctlStub writes a stand-in for the swanctl binary so Apply can be
 // exercised through the real exec path without strongSwan installed.
 func writeSwanctlStub(t *testing.T) string {
@@ -85,6 +92,7 @@ func TestRunApplyRequiresReason(t *testing.T) {
 }
 
 func TestRunApplyWritesConfigAndAudits(t *testing.T) {
+	setIntentSecrets(t)
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "swanctl.conf")
 	dbPath := filepath.Join(dir, "simpul.db")
@@ -197,6 +205,7 @@ func TestRunApplyDryRunWritesNothing(t *testing.T) {
 }
 
 func TestRunObserveShowsAppliedConfig(t *testing.T) {
+	setIntentSecrets(t)
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "swanctl.conf")
 	dbPath := filepath.Join(dir, "simpul.db")

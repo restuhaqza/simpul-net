@@ -1,0 +1,49 @@
+# Peer A of the integration test. The tunnel's first termination is this peer,
+# so Simpul renders A's local address and traffic selectors.
+devices:
+  - name: hq-fw
+    site: hq
+    vendor: strongswan
+    address: 198.18.0.10
+  - name: branch-fw
+    site: branch
+    vendor: strongswan
+    address: 198.18.0.20
+
+prefixes:
+  - name: hq-lan
+    cidr: 10.10.0.0/24
+    site: hq
+    tags: [prod]
+  - name: branch-lan
+    cidr: 10.20.0.0/24
+    site: branch
+    tags: [prod]
+
+groups:
+  - name: hq-net
+    owner: network-team
+    selector: site:hq
+  - name: branch-net
+    owner: network-team
+    selector: site:branch
+
+tunnels:
+  - name: hq-branch
+    psk_ref: env:SIMPUL_IT_PSK
+    terminations:
+      - device: hq-fw
+        address: 198.18.0.10
+        role: active
+      - device: branch-fw
+        address: 198.18.0.20
+        role: passive
+
+policies:
+  - name: hq-to-branch
+    order: 10
+    action: allow
+    source: branch-net
+    destination: hq-net
+    services: [tcp/443]
+    tunnel: hq-branch

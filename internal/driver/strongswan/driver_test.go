@@ -2,6 +2,7 @@ package strongswan
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
@@ -15,13 +16,28 @@ import (
 
 type fakeRunner struct {
 	calls  [][]string
+	loads  [][]byte
 	output string
 	err    error
 }
 
 func (f *fakeRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
 	f.calls = append(f.calls, append([]string{name}, args...))
+	for i, arg := range args {
+		if arg != "--file" || i+1 >= len(args) {
+			continue
+		}
+		data, _ := os.ReadFile(args[i+1])
+		f.loads = append(f.loads, data)
+	}
 	return []byte(f.output), f.err
+}
+
+// setSecrets sets the environment variables the test intent references.
+func setSecrets(t *testing.T) {
+	t.Helper()
+	t.Setenv("SIMPUL_PSK_HQ_BRANCH", "primary-secret")
+	t.Setenv("SIMPUL_PSK_HQ_BACKUP", "backup-secret")
 }
 
 func desiredConfig(t *testing.T) driver.Config {
@@ -64,6 +80,7 @@ func TestPlanApplyAndPlanAgain(t *testing.T) {
 	d := newTestDriver(t, path, runner)
 	device := driver.Device{Name: "localhost"}
 	want := desiredConfig(t)
+	setSecrets(t)
 
 	plan, err := d.Plan(ctx, device, want)
 	if err != nil {
@@ -96,8 +113,25 @@ func TestPlanApplyAndPlanAgain(t *testing.T) {
 		t.Fatalf("want one reload, got %v", runner.calls)
 	}
 	reload := runner.calls[0]
-	if reload[0] != "swanctl" || reload[1] != "--load-all" || reload[2] != "--file" || reload[3] != path {
+	if reload[0] != "swanctl" || reload[1] != "--load-all" || reload[2] != "--file" {
 		t.Fatalf("unexpected reload command: %v", reload)
+	}
+	if reload[3] == path {
+		t.Fatalf("swanctl must load a resolved copy, not the managed file with its references: %v", reload)
+	}
+	if len(runner.loads) != 1 {
+		t.Fatalf("want the content handed to swanctl, got %d loads", len(runner.loads))
+	}
+	loaded := string(runner.loads[0])
+	if strings.Contains(loaded, "%env:") {
+		t.Fatalf("loaded config still holds a secret reference:\n%s", loaded)
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte("primary-secret"))
+	if !strings.Contains(loaded, `secret = "0s`+encoded+`"`) {
+		t.Fatalf("loaded config should carry the base64 secret, got:\n%s", loaded)
+	}
+	if _, err := os.Stat(reload[3]); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the temporary load file must be removed, stat: %v", err)
 	}
 
 	again, err := d.Plan(ctx, device, want)
@@ -116,6 +150,7 @@ func TestApplyIsIdempotent(t *testing.T) {
 	d := newTestDriver(t, path, runner)
 	device := driver.Device{Name: "localhost"}
 	want := desiredConfig(t)
+	setSecrets(t)
 
 	plan, err := d.Plan(ctx, device, want)
 	if err != nil {
@@ -176,6 +211,7 @@ func TestApplyWritesBackup(t *testing.T) {
 	d := newTestDriver(t, path, runner)
 	device := driver.Device{Name: "localhost"}
 	want := desiredConfig(t)
+	setSecrets(t)
 
 	plan, err := d.Plan(ctx, device, want)
 	if err != nil {
@@ -205,6 +241,7 @@ func TestApplyRestoresConfigWhenReloadFails(t *testing.T) {
 	d := newTestDriver(t, path, runner)
 	device := driver.Device{Name: "localhost"}
 	want := desiredConfig(t)
+	setSecrets(t)
 
 	plan, err := d.Plan(ctx, device, want)
 	if err != nil {
@@ -240,6 +277,7 @@ func TestApplyDryRunChangesNothing(t *testing.T) {
 	d := newTestDriver(t, path, runner)
 	device := driver.Device{Name: "localhost"}
 	want := desiredConfig(t)
+	setSecrets(t)
 
 	plan, err := d.Plan(ctx, device, want)
 	if err != nil {
@@ -296,5 +334,59 @@ func TestPlanReportsStructuredUpdate(t *testing.T) {
 	}
 	if !strings.Contains(fields[0].After, "10.250.0.0/24") || strings.Contains(fields[0].Before, "10.250.0.0/24") {
 		t.Fatalf("field diff should show the added prefix, got %+v", fields[0])
+	}
+}
+
+func TestApplyFailsBeforeTouchingDeviceWhenSecretIsMissing(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "swanctl.conf")
+	runner := &fakeRunner{}
+	d := newTestDriver(t, path, runner)
+	device := driver.Device{Name: "localhost"}
+	want := desiredConfig(t)
+
+	// Only one of the two referenced variables is present.
+	t.Setenv("SIMPUL_PSK_HQ_BRANCH", "primary-secret")
+	t.Setenv("SIMPUL_PSK_HQ_BACKUP", "")
+	os.Unsetenv("SIMPUL_PSK_HQ_BACKUP")
+
+	plan, err := d.Plan(ctx, device, want)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	err = d.Apply(ctx, device, plan, driver.ApplyOpts{Reason: "test"})
+	if err == nil {
+		t.Fatal("expected Apply to fail when a secret is missing")
+	}
+	if !strings.Contains(err.Error(), "SIMPUL_PSK_HQ_BACKUP") {
+		t.Fatalf("error should name the missing variable, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "not set") {
+		t.Fatalf("error should say the variable is not set, got: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a failed apply must not write the config, stat: %v", err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("a failed apply must not reach the daemon, got %v", runner.calls)
+	}
+}
+
+func TestExpandSecretsUsesBase64SoAnyValueSurvives(t *testing.T) {
+	text := "secrets {\n    ike-a {\n        secret = \"%env:PSK%\"\n    }\n}\n"
+	value := `p"a\ss word` + "\t" + "x"
+	expanded, err := expandSecrets(text, func(string) (string, bool) { return value, true })
+	if err != nil {
+		t.Fatalf("expandSecrets: %v", err)
+	}
+	want := `secret = "0s` + base64.StdEncoding.EncodeToString([]byte(value)) + `"`
+	if !strings.Contains(expanded, want) {
+		t.Fatalf("expanded config should contain %q, got:\n%s", want, expanded)
+	}
+	if strings.Contains(expanded, "%env:") {
+		t.Fatalf("expanded config still holds a reference:\n%s", expanded)
+	}
+	if _, err := expandSecrets(text, func(string) (string, bool) { return "", false }); err == nil {
+		t.Fatal("expected an error for a missing environment variable")
 	}
 }

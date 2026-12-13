@@ -21,7 +21,7 @@ connections {
             edge-a-b {
                 local_ts = 10.1.0.0/24
                 remote_ts = 10.2.0.0/24
-                esp_proposals = aes128gcm16-sha256-ecp384
+                esp_proposals = aes128gcm16-ecp384
                 start_action = trap
                 dpd_action = restart
             }

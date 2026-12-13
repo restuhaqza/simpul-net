@@ -18,9 +18,14 @@ import (
 
 // Default proposals apply when a tunnel does not override them. Each list is
 // tried in order: an AEAD proposal first, then a classic one for older peers.
+//
+// An AEAD cipher has no separate integrity algorithm, so its proposal must not
+// name one: strongSwan silently drops "sha256" from aes256gcm16-sha256-ecp256
+// instead of rejecting the file, which hides the mistake until someone reads
+// the negotiated SA. IKE names the PRF explicitly; ESP does not take one.
 var (
-	DefaultIKEProposals = []string{"aes256gcm16-sha256-ecp256", "aes256-sha256-modp2048"}
-	DefaultESPProposals = []string{"aes256gcm16-sha256-ecp256", "aes256-sha256-modp2048"}
+	DefaultIKEProposals = []string{"aes256gcm16-prfsha256-ecp256", "aes256-sha256-modp2048"}
+	DefaultESPProposals = []string{"aes256gcm16-ecp256", "aes256-sha256-modp2048"}
 )
 
 // Render builds the desired configuration from an intent.

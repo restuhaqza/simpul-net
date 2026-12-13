@@ -9,11 +9,13 @@ package strongswan
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/restuhaqza/simpul-net/internal/driver"
@@ -75,6 +77,11 @@ func (d *Driver) Plan(ctx context.Context, device driver.Device, want driver.Des
 // makes a second apply against the same state a no-op. If reloading fails the
 // previous file is restored and reloaded, so a failed apply leaves the device
 // on the configuration it had before.
+//
+// The managed file keeps secret references rather than values. swanctl has no
+// syntax for environment references, so the file handed to it is written to a
+// private temporary sibling with the referenced secrets resolved. The managed
+// file, its backup, and the repository never contain a value.
 func (d *Driver) Apply(ctx context.Context, _ driver.Device, diff driver.Diff, opts driver.ApplyOpts) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -86,6 +93,11 @@ func (d *Driver) Apply(ctx context.Context, _ driver.Device, diff driver.Diff, o
 	text, err := render.Text(diff.Want())
 	if err != nil {
 		return fmt.Errorf("render config: %w", err)
+	}
+	// Resolve secrets before touching the device: a missing value must fail
+	// the apply without writing a config the daemon cannot authenticate with.
+	if _, err := expandSecrets(text, os.LookupEnv); err != nil {
+		return err
 	}
 
 	previous, hadPrevious, err := readExisting(d.Path)
@@ -101,11 +113,11 @@ func (d *Driver) Apply(ctx context.Context, _ driver.Device, diff driver.Diff, o
 		return err
 	}
 
-	if reloadErr := d.reload(ctx); reloadErr != nil {
+	if reloadErr := d.load(ctx, []byte(text)); reloadErr != nil {
 		if restoreErr := restore(d.Path, previous, hadPrevious); restoreErr != nil {
 			return fmt.Errorf("reload failed (%v); restoring the previous config failed: %w", reloadErr, restoreErr)
 		}
-		if again := d.reload(ctx); again != nil {
+		if again := d.load(ctx, previousOrEmpty(previous, hadPrevious)); again != nil {
 			return fmt.Errorf("reload failed (%v); previous config restored but reloading it also failed: %w", reloadErr, again)
 		}
 		return fmt.Errorf("reload failed; previous config restored: %w", reloadErr)
@@ -127,16 +139,95 @@ func (d *Driver) verify(ctx context.Context, diff driver.Diff) error {
 	return nil
 }
 
-// reload asks the daemon to load the managed file.
-func (d *Driver) reload(ctx context.Context) error {
-	output, err := d.Runner.Run(ctx, d.Bin, "--load-all", "--file", d.Path)
+// load hands a rendered config to swanctl. Secret references are resolved into
+// a private temporary file first, because swanctl reads values, not
+// environment references. The managed file is never handed over as-is when it
+// contains a reference, and the temporary file is removed before load returns.
+func (d *Driver) load(ctx context.Context, text []byte) error {
+	expanded, err := expandSecrets(string(text), os.LookupEnv)
+	if err != nil {
+		return err
+	}
+
+	directory := filepath.Dir(d.Path)
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", directory, err)
+	}
+	temp, err := os.CreateTemp(directory, ".simpul-load-*.conf")
+	if err != nil {
+		return fmt.Errorf("write load config: %w", err)
+	}
+	tempPath := temp.Name()
+	defer os.Remove(tempPath)
+
+	if _, err := temp.WriteString(expanded); err != nil {
+		temp.Close()
+		return fmt.Errorf("write load config: %w", err)
+	}
+	if err := temp.Chmod(0o600); err != nil {
+		temp.Close()
+		return fmt.Errorf("chmod %s: %w", tempPath, err)
+	}
+	if err := temp.Close(); err != nil {
+		return fmt.Errorf("write load config: %w", err)
+	}
+
+	return d.runLoad(ctx, tempPath)
+}
+
+// runLoad asks the daemon to load one file.
+func (d *Driver) runLoad(ctx context.Context, path string) error {
+	output, err := d.Runner.Run(ctx, d.Bin, "--load-all", "--file", path)
 	if err == nil {
 		return nil
 	}
 	if message := strings.TrimSpace(string(output)); message != "" {
-		return fmt.Errorf("%s --load-all --file %s failed: %w: %s", d.Bin, d.Path, err, message)
+		return fmt.Errorf("%s --load-all --file %s failed: %w: %s", d.Bin, path, err, message)
 	}
-	return fmt.Errorf("%s --load-all --file %s failed: %w", d.Bin, d.Path, err)
+	return fmt.Errorf("%s --load-all --file %s failed: %w", d.Bin, path, err)
+}
+
+// secretReference matches the reference render.Text writes for a PSK.
+var secretReference = regexp.MustCompile(`secret = "%env:([A-Za-z_][A-Za-z0-9_]*)%"`)
+
+// expandSecrets replaces every secret reference with the value of the named
+// environment variable. The value is base64-encoded behind swanctl's "0s"
+// prefix, so a PSK containing quotes, backslashes, or spaces survives the
+// config syntax unchanged.
+func expandSecrets(text string, lookup func(string) (string, bool)) (string, error) {
+	var missing []string
+	seen := make(map[string]struct{})
+	expanded := secretReference.ReplaceAllStringFunc(text, func(line string) string {
+		match := secretReference.FindStringSubmatch(line)
+		name := match[1]
+		value, found := lookup(name)
+		if !found || value == "" {
+			if _, reported := seen[name]; !reported {
+				seen[name] = struct{}{}
+				missing = append(missing, name)
+			}
+			return line
+		}
+		return `secret = "0s` + base64.StdEncoding.EncodeToString([]byte(value)) + `"`
+	})
+	if len(missing) > 0 {
+		return "", fmt.Errorf("secret references environment %s, which is not set or empty; export it before applying",
+			strings.Join(missing, ", "))
+	}
+	if strings.Contains(expanded, "%env:") {
+		return "", fmt.Errorf("config holds a secret reference this driver cannot resolve; it must look like secret = \"%%env:NAME%%\"")
+	}
+	return expanded, nil
+}
+
+// previousOrEmpty returns the config to reload after a failed apply. A device
+// with no previous file must end with no managed connections, not with the
+// half-loaded file that failed.
+func previousOrEmpty(previous []byte, existed bool) []byte {
+	if existed {
+		return previous
+	}
+	return []byte("connections {\n}\n\nsecrets {\n}\n")
 }
 
 // restore puts the previous file back, or removes the file when there was none.

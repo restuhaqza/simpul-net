@@ -3,7 +3,7 @@
 connections {
     hub-spoke {
         version = 2
-        proposals = aes256gcm16-sha256-ecp256, aes256-sha256-modp2048
+        proposals = aes256gcm16-prfsha256-ecp256, aes256-sha256-modp2048
         local_addrs = 10.0.0.1
         remote_addrs = 10.0.0.2
 
@@ -21,7 +21,7 @@ connections {
             hub-spoke {
                 local_ts = 172.16.0.0/16
                 remote_ts = 192.168.0.0/16
-                esp_proposals = aes256gcm16-sha256-ecp256, aes256-sha256-modp2048
+                esp_proposals = aes256gcm16-ecp256, aes256-sha256-modp2048
                 start_action = trap
                 dpd_action = restart
             }

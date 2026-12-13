@@ -30,7 +30,7 @@ tunnels:
   - name: edge-a-b
     psk_ref: env:EDGE_AB_PSK
     ike_proposals: [aes128-sha256-modp3072]
-    esp_proposals: [aes128gcm16-sha256-ecp384]
+    esp_proposals: [aes128gcm16-ecp384]
     terminations:
       - device: edge-a
         address: 192.0.2.10
