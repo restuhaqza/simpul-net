@@ -72,6 +72,8 @@ paths:
                 type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
   /v1/intent:
@@ -88,6 +90,8 @@ paths:
                 $ref: "#/components/schemas/IntentEnvelope"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "422":
           $ref: "#/components/responses/UnprocessableEntity"
         "500":
@@ -112,6 +116,8 @@ paths:
                 $ref: "#/components/schemas/Plan"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "422":
           $ref: "#/components/responses/UnprocessableEntity"
         "500":
@@ -148,6 +154,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
@@ -175,6 +183,8 @@ paths:
                 $ref: "#/components/schemas/Drift"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "502":
@@ -197,6 +207,8 @@ paths:
                 $ref: "#/components/schemas/Group"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "404":
           $ref: "#/components/responses/NotFound"
         "422":
@@ -300,6 +312,17 @@ components:
             $ref: "#/components/schemas/Error"
     Forbidden:
       description: The token scope is insufficient or the required client certificate is missing.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    TooManyRequests:
+      description: The per-token request bucket is empty; retry after the Retry-After delay.
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+          description: Seconds to wait before retrying.
       content:
         application/json:
           schema:

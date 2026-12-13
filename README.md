@@ -55,8 +55,9 @@ simpul apply testdata/intent.yaml --reason "..." --config ./swanctl.conf
 simpul observe --config ./swanctl.conf                   # read the device, print health, snapshot it
 simpul drift --config ./swanctl.conf                     # compare with the last applied plan
 simpul reconcile --once --apply --config ./swanctl.conf  # observe/drift, repair only a lost daemon state
-simpul prune --keep 50 --max-age 720h                    # delete old snapshots for one device
+simpul prune --keep 50 --max-age 720h --audit-max-age 180d  # delete old snapshots and audit rows
 simpul serve --config simpul-serve.yaml                  # serve the HTTP API
+simpul token-rotate --name dashboard --expires 720h      # rotate a serve token; print it once
 simpul version
 ```
 
@@ -113,6 +114,8 @@ In the long-running loop, device and vici failures are transient and use exponen
 
 Snapshots no longer grow without bound. `observe` applies retention after every snapshot, and `simpul prune` applies it on demand, both with `--keep N` (default 100 per device, 0 keeps all) and `--max-age DURATION` (default 720h, 0 disables). Negative values are rejected. Retention deletes only rows in `device_snapshots`; the applied-plan baseline in `applied_plans` survives every prune, which the tests check explicitly.
 
+`prune` also removes audit rows older than **180 days** by default (`--audit-max-age`, 0 disables). A row whose plan id is still referenced by `applied_plans` is never deleted, so the current baseline remains traceable. The default window is a deliberate choice recorded in the spec.
+
 ## HTTP API
 
 `simpul serve --config simpul-serve.yaml` serves one intent and one device. Tokens are configured as SHA-256 hashes, never plaintext:
@@ -133,6 +136,9 @@ tokens:
     scope: apply
     hash: sha256:91...
     expires_at: 2027-01-01T00:00:00Z
+rate_limit:
+  requests_per_second: 10
+  burst: 20
 mtls:
   enabled: true
   cert_file: /etc/simpul/server.crt
@@ -144,7 +150,8 @@ webhook:
   intent_in_repo: intent.yaml
 ```
 
-`read` tokens can call intent, plan, drift, and group members. `apply` tokens can do those too, and only they may call apply; a read token gets `403`. Missing, unknown, and expired tokens get the same `401` body, so an error cannot reveal whether a token exists. The apply route additionally requires a verified client certificate when mTLS is enabled; when it is disabled, startup logs that apply is token-only.
+`read` tokens can call intent, plan, drift, group members, and metrics. `apply` tokens can do those too, and only they may call apply; a read token gets `403`. Requests are limited per token name by a token bucket, defaulting to 10 requests per second with a burst of 20. An over-limit request gets `429` with `Retry-After`. Use `simpul token-rotate --name NAME --expires 720h` to write a fresh digest and expiry; the plaintext token is printed once to stdout and never written to the config or a log. Restart `serve` after rotation.
+ Missing, unknown, and expired tokens get the same `401` body, so an error cannot reveal whether a token exists. The apply route additionally requires a verified client certificate when mTLS is enabled; when it is disabled, startup logs that apply is token-only.
 
 `GET /metrics` is behind a read token and exposes `simpul_plan_total`, `simpul_apply_total`, `simpul_drift_total`, `simpul_repair_total`, `simpul_apply_duration_seconds`, `simpul_loaded_connections`, and `simpul_last_drift_age_seconds`, each labelled by device. Apply and repair counters are rebuilt from the audit log at scrape time, so a reconcile process sharing the database is visible. `/readyz` checks the store, the intent, and vici; a failure returns 503 with a per-check reason.
 

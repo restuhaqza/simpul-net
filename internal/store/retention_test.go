@@ -189,3 +189,65 @@ func TestPruneSnapshotsRejectsNegativeLimits(t *testing.T) {
 		t.Fatalf("disabled policy removed %d snapshots", removed)
 	}
 }
+
+func TestPruneAuditKeepsBaselinePlanRows(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	old := time.Now().Add(-48 * time.Hour)
+
+	if err := s.RecordAppliedPlan(ctx, AppliedPlan{
+		Device: "hq-fw", ConfigPath: "/etc/swanctl/swanctl.conf",
+		PlanID: "baseline-plan", At: old,
+		Config: driver.Config{Connections: []driver.Connection{{Name: "hq-branch"}}},
+	}); err != nil {
+		t.Fatalf("RecordAppliedPlan: %v", err)
+	}
+
+	rows := []AuditRecord{
+		{At: old, Action: "apply", PlanID: "baseline-plan", Reason: "old baseline apply"},
+		{At: old, Action: "apply", PlanID: "other-plan", Reason: "old non-baseline apply"},
+		{At: old, Action: "reconcile", PlanID: "", Reason: "old no-plan reconcile"},
+		{At: time.Now(), Action: "apply", PlanID: "recent-plan", Reason: "recent apply"},
+	}
+	for _, row := range rows {
+		if _, err := s.RecordAudit(ctx, row); err != nil {
+			t.Fatalf("RecordAudit: %v", err)
+		}
+	}
+
+	removed, err := s.PruneAudit(ctx, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("PruneAudit: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("removed = %d, want 2", removed)
+	}
+
+	var reasons []string
+	query, err := s.DB().Query(`SELECT reason FROM audit_log ORDER BY id`)
+	if err != nil {
+		t.Fatalf("query audit: %v", err)
+	}
+	defer query.Close()
+	for query.Next() {
+		var reason string
+		if err := query.Scan(&reason); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		reasons = append(reasons, reason)
+	}
+	if len(reasons) != 2 || reasons[0] != "old baseline apply" || reasons[1] != "recent apply" {
+		t.Fatalf("remaining audit rows = %v", reasons)
+	}
+
+	if _, found, err := s.LastAppliedPlan(ctx, "hq-fw"); err != nil || !found {
+		t.Fatalf("baseline after audit prune: found=%v err=%v", found, err)
+	}
+
+	if _, err := s.PruneAudit(ctx, -time.Hour); err == nil {
+		t.Fatal("a negative audit retention must be rejected")
+	}
+	if removed, err := s.PruneAudit(ctx, 0); err != nil || removed != 0 {
+		t.Fatalf("disabled audit retention = %d, %v", removed, err)
+	}
+}

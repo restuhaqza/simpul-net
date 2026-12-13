@@ -33,6 +33,7 @@ type Server struct {
 	webhookSecret []byte
 	plans         *planCache
 	metrics       *metrics.Registry
+	limiter       *rateLimiter
 	applyMu       sync.Mutex
 	lastDriftMu   sync.Mutex
 	lastDrift     map[string]time.Time
@@ -71,6 +72,9 @@ func New(cfg Config) (*Server, error) {
 		plans:         newPlanCache(time.Now),
 		metrics:       metrics.NewRegistry(),
 		lastDrift:     make(map[string]time.Time),
+	}
+	if !cfg.RateLimit.Disabled {
+		server.limiter = newRateLimiter(cfg.RateLimit.RequestsPerSecond, cfg.RateLimit.Burst)
 	}
 	for _, token := range cfg.Tokens {
 		digest, ok := decodeTokenHash(token.Hash)
