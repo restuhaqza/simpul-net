@@ -275,7 +275,7 @@ A `read` token can never apply, even with a valid plan id and reason. The `expir
 | `GET /healthz` | none | `200` liveness | |
 | `GET /readyz` | none | `200` ready | `503` database or intent not ready |
 | `GET /v1/intent` | read | `200` parsed intent and resolved groups | `401` `403` `422` invalid intent `500` unreadable |
-| `POST /v1/plan` | read | `200` plan id, summary, changes, short secret hashes | `401` `403` `422` `502` device error |
+| `POST /v1/plan` | read | `200` plan id, summary, changes, short secret hashes | `401` `403` `422` `500` unreadable intent, `502` device error |
 | `POST /v1/apply` | apply (+ client cert when mTLS is on) | `200` applied or noop | `400` bad body or missing reason, `401`, `403`, `404` unknown plan, `409` stale plan, `422`, `500`, `502` |
 | `GET /v1/drift` | read | `200` drift report, including `baseline:false` when there is none | `401` `403` `500` `502` |
 | `GET /v1/groups/{name}/members` | read | `200` group and its prefixes | `401` `403` `404` unknown group, `422` `500` |
