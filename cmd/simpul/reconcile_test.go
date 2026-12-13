@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/restuhaqza/simpul-net/internal/backoff"
 	"github.com/restuhaqza/simpul-net/internal/driver"
 	"github.com/restuhaqza/simpul-net/internal/driver/strongswan"
 	"github.com/restuhaqza/simpul-net/internal/store"
@@ -509,9 +512,9 @@ func TestReconcileDoesNotRepairWhenTheAuditRowCannotBeWritten(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := reconcileRepairNow(ctx, s, target, flags, applied,
+	outcome := reconcileRepairNow(ctx, s, target, flags, applied,
 		reconcileAssessment{Action: reconcileRepair, Reason: repairReasonNoLoadedState}, &stdout, &stderr)
-	if code == 0 {
+	if outcome.code == 0 {
 		t.Fatal("a repair without an audit row must fail")
 	}
 	if runner.calls != 0 {
@@ -523,4 +526,142 @@ func TestReconcileDoesNotRepairWhenTheAuditRowCannotBeWritten(t *testing.T) {
 	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
 		t.Fatalf("no config may be written, stat: %v", err)
 	}
+}
+
+func TestReconcileLoopBacksOffTransientErrorsAndResets(t *testing.T) {
+	tracker := backoff.NewTracker(backoff.Policy{Initial: time.Second, Max: 4 * time.Second})
+	outcomes := []roundOutcome{
+		roundResult(1, roundTransient),
+		roundResult(1, roundTransient),
+		roundResult(1, roundTransient),
+		roundResult(0, roundOK),
+		roundResult(1, roundTransient),
+	}
+	index := 0
+	round := func(context.Context) roundOutcome {
+		outcome := outcomes[index]
+		index++
+		return outcome
+	}
+
+	var waits []time.Duration
+	sleep := func(_ context.Context, delay time.Duration) bool {
+		waits = append(waits, delay)
+		return len(waits) < len(outcomes)
+	}
+
+	code := reconcileLoop(context.Background(), round, 10*time.Second, tracker, "hq-fw", sleep, io.Discard, io.Discard)
+	if code != 0 {
+		t.Fatalf("loop exit = %d, want 0", code)
+	}
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 10 * time.Second, time.Second}
+	if len(waits) != len(want) {
+		t.Fatalf("waits = %v, want %v", waits, want)
+	}
+	for i := range want {
+		if waits[i] != want[i] {
+			t.Fatalf("wait %d = %s, want %s; all waits %v", i, waits[i], want[i], waits)
+		}
+		if waits[i] <= 0 {
+			t.Fatalf("wait %d is not positive: %v", i, waits)
+		}
+	}
+}
+
+func TestReconcileLoopStopsOnFatalError(t *testing.T) {
+	tracker := backoff.NewTracker(backoff.Policy{Initial: time.Second, Max: time.Minute})
+	slept := false
+	round := func(context.Context) roundOutcome {
+		return roundResult(1, roundFatal)
+	}
+	code := reconcileLoop(context.Background(), round, 30*time.Second, tracker, "hq-fw",
+		func(context.Context, time.Duration) bool {
+			slept = true
+			return true
+		}, io.Discard, io.Discard)
+	if code != 1 {
+		t.Fatalf("fatal loop exit = %d, want 1", code)
+	}
+	if slept {
+		t.Fatal("a fatal error must stop the loop without another wait")
+	}
+}
+
+func TestReconcileRoundClassifiesFailures(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("vici failure is transient", func(t *testing.T) {
+		run := newReconcileRun(t)
+		run.applyBaseline(t)
+		flags := reconcileOptions{
+			deviceFlags: deviceFlags{
+				config: run.configPath,
+				bin:    run.stub.bin,
+				vici:   filepath.Join(run.dir, "missing.vici"),
+				device: "localhost",
+				db:     run.dbPath,
+			},
+			actor: "unit-test",
+		}
+		s, err := store.Open(ctx, run.dbPath)
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer s.Close()
+		outcome := reconcileRound(ctx, s, newDriver(flags.deviceFlags), flags, io.Discard, io.Discard)
+		if outcome.code != 1 || outcome.state != roundTransient {
+			t.Fatalf("vici failure outcome = %+v, want transient", outcome)
+		}
+	})
+
+	t.Run("invalid managed config is fatal", func(t *testing.T) {
+		run := newReconcileRun(t)
+		run.applyBaseline(t)
+		if err := os.WriteFile(run.configPath, []byte("connections {\n"), 0o600); err != nil {
+			t.Fatalf("write invalid config: %v", err)
+		}
+		flags := reconcileOptions{
+			deviceFlags: deviceFlags{
+				config: run.configPath,
+				bin:    run.stub.bin,
+				vici:   run.socket,
+				device: "localhost",
+				db:     run.dbPath,
+			},
+			actor: "unit-test",
+		}
+		s, err := store.Open(ctx, run.dbPath)
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		defer s.Close()
+		outcome := reconcileRound(ctx, s, newDriver(flags.deviceFlags), flags, io.Discard, io.Discard)
+		if outcome.code != 1 || outcome.state != roundFatal {
+			t.Fatalf("config failure outcome = %+v, want fatal", outcome)
+		}
+	})
+
+	t.Run("closed store is fatal", func(t *testing.T) {
+		run := newReconcileRun(t)
+		run.applyBaseline(t)
+		flags := reconcileOptions{
+			deviceFlags: deviceFlags{
+				config: run.configPath,
+				bin:    run.stub.bin,
+				vici:   run.socket,
+				device: "localhost",
+				db:     run.dbPath,
+			},
+			actor: "unit-test",
+		}
+		s, err := store.Open(ctx, run.dbPath)
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		s.Close()
+		outcome := reconcileRound(ctx, s, newDriver(flags.deviceFlags), flags, io.Discard, io.Discard)
+		if outcome.code != 1 || outcome.state != roundFatal {
+			t.Fatalf("store failure outcome = %+v, want fatal", outcome)
+		}
+	})
 }

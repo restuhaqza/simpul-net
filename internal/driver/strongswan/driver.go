@@ -22,6 +22,29 @@ import (
 	"github.com/restuhaqza/simpul-net/internal/render"
 )
 
+// ConfigError marks a failure caused by Simpul's managed config or credentials
+// rather than by the daemon. Reconcile treats it as fatal instead of retrying.
+type ConfigError struct {
+	Err error
+}
+
+func (e *ConfigError) Error() string { return e.Err.Error() }
+func (e *ConfigError) Unwrap() error { return e.Err }
+
+// IsConfigError reports whether err came from rendering, resolving, or writing
+// the managed config.
+func IsConfigError(err error) bool {
+	var target *ConfigError
+	return errors.As(err, &target)
+}
+
+func configError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &ConfigError{Err: err}
+}
+
 // Driver applies configuration to the strongSwan instance that reads Path.
 type Driver struct {
 	// Path is the swanctl.conf file Simpul manages.
@@ -128,30 +151,30 @@ func (d *Driver) Apply(ctx context.Context, _ driver.Device, diff driver.Diff, o
 
 	text, err := render.Text(diff.Want())
 	if err != nil {
-		return fmt.Errorf("render config: %w", err)
+		return configError(fmt.Errorf("render config: %w", err))
 	}
 	// Resolve secrets before touching the device: a missing value must fail
 	// the apply without writing a config the daemon cannot authenticate with.
 	if _, err := expandSecrets(text, os.LookupEnv); err != nil {
-		return err
+		return configError(err)
 	}
 
 	previous, hadPrevious, err := readExisting(d.Path)
 	if err != nil {
-		return fmt.Errorf("read current config: %w", err)
+		return configError(fmt.Errorf("read current config: %w", err))
 	}
 	if hadPrevious {
 		if err := os.WriteFile(d.Path+".bak", previous, 0o600); err != nil {
-			return fmt.Errorf("backup %s: %w", d.Path+".bak", err)
+			return configError(fmt.Errorf("backup %s: %w", d.Path+".bak", err))
 		}
 	}
 	if err := writeAtomic(d.Path, []byte(text)); err != nil {
-		return err
+		return configError(err)
 	}
 
 	if reloadErr := d.load(ctx, []byte(text)); reloadErr != nil {
 		if restoreErr := restore(d.Path, previous, hadPrevious); restoreErr != nil {
-			return fmt.Errorf("reload failed (%v); restoring the previous config failed: %w", reloadErr, restoreErr)
+			return configError(fmt.Errorf("reload failed (%v); restoring the previous config failed: %w", reloadErr, restoreErr))
 		}
 		if again := d.load(ctx, previousOrEmpty(previous, hadPrevious)); again != nil {
 			return fmt.Errorf("reload failed (%v); previous config restored but reloading it also failed: %w", reloadErr, again)
@@ -159,7 +182,7 @@ func (d *Driver) Apply(ctx context.Context, _ driver.Device, diff driver.Diff, o
 		return fmt.Errorf("reload failed; previous config restored: %w", reloadErr)
 	}
 
-	return d.verify(ctx, diff)
+	return configError(d.verify(ctx, diff))
 }
 
 // verify re-reads the file and checks that it now matches the plan. A load that
@@ -182,30 +205,30 @@ func (d *Driver) verify(ctx context.Context, diff driver.Diff) error {
 func (d *Driver) load(ctx context.Context, text []byte) error {
 	expanded, err := expandSecrets(string(text), os.LookupEnv)
 	if err != nil {
-		return err
+		return configError(err)
 	}
 
 	directory := filepath.Dir(d.Path)
 	if err := os.MkdirAll(directory, 0o755); err != nil {
-		return fmt.Errorf("create %s: %w", directory, err)
+		return configError(fmt.Errorf("create %s: %w", directory, err))
 	}
 	temp, err := os.CreateTemp(directory, ".simpul-load-*.conf")
 	if err != nil {
-		return fmt.Errorf("write load config: %w", err)
+		return configError(fmt.Errorf("write load config: %w", err))
 	}
 	tempPath := temp.Name()
 	defer os.Remove(tempPath)
 
 	if _, err := temp.WriteString(expanded); err != nil {
 		temp.Close()
-		return fmt.Errorf("write load config: %w", err)
+		return configError(fmt.Errorf("write load config: %w", err))
 	}
 	if err := temp.Chmod(0o600); err != nil {
 		temp.Close()
-		return fmt.Errorf("chmod %s: %w", tempPath, err)
+		return configError(fmt.Errorf("chmod %s: %w", tempPath, err))
 	}
 	if err := temp.Close(); err != nil {
-		return fmt.Errorf("write load config: %w", err)
+		return configError(fmt.Errorf("write load config: %w", err))
 	}
 
 	return d.runLoad(ctx, tempPath)

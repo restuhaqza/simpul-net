@@ -13,6 +13,7 @@ security:
   - bearerAuth: []
 tags:
   - name: health
+  - name: metrics
   - name: intent
   - name: plan
   - name: apply
@@ -43,17 +44,34 @@ paths:
       security: []
       responses:
         "200":
-          description: The database responds and the intent is readable and valid.
+          description: The store, intent, and vici health are all ready.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Status"
+                $ref: "#/components/schemas/Readiness"
         "503":
-          description: The database or intent is not ready.
+          description: At least one readiness check failed; checks carries the reason.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
+                $ref: "#/components/schemas/Readiness"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /metrics:
+    get:
+      operationId: getMetrics
+      tags: [metrics]
+      summary: Prometheus text exposition
+      description: Requires a read or apply bearer token.
+      responses:
+        "200":
+          description: Prometheus text exposition for plan, apply, drift, repair, loaded connections, and drift age.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
   /v1/intent:
@@ -341,6 +359,29 @@ components:
       properties:
         status:
           type: string
+    ReadinessCheck:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        error:
+          type: string
+        problems:
+          type: array
+          items:
+            type: string
+    Readiness:
+      type: object
+      required: [status, checks]
+      properties:
+        status:
+          type: string
+          enum: [ready, not ready]
+        checks:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/ReadinessCheck"
     Error:
       type: object
       required: [error]
