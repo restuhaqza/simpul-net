@@ -71,7 +71,19 @@ func TestIntegrationDockerTunnel(t *testing.T) {
 	})
 
 	build := filepath.Join("testdata", "docker")
-	docker(t, "build", "-q", "-t", integrationImage, build)
+	image := defaultIntegrationImage
+	if custom := os.Getenv("SIMPUL_DOCKER_IMAGE"); custom != "" {
+		image = custom
+		t.Logf("using prebuilt peer image %s", image)
+	} else {
+		docker(t, "build", "-q", "-t", image, build)
+	}
+	libipsec := os.Getenv("SIMPUL_DOCKER_IPSEC") == "libipsec"
+	if libipsec {
+		if _, err := os.Stat("/dev/net/tun"); err != nil {
+			t.Fatalf("SIMPUL_DOCKER_IPSEC=libipsec needs /dev/net/tun on the host: %v", err)
+		}
+	}
 	docker(t, "network", "create", "--subnet", subnet, network)
 
 	// Each peer gets its own directory mounted at the same absolute path, so
@@ -91,10 +103,13 @@ func TestIntegrationDockerTunnel(t *testing.T) {
 			"--ip", peer.ip,
 			"--cap-add", "NET_ADMIN",
 			"-v", peer.dir + ":" + peer.dir}
+		if libipsec {
+			args = append(args, "--device", "/dev/net/tun")
+		}
 		if peer.run != "" {
 			args = append(args, "-v", peer.run+":/run")
 		}
-		args = append(args, integrationImage)
+		args = append(args, image)
 		docker(t, args...)
 	}
 	waitFor(t, "charon on peer A", func() error { return swanctlStats(peerA) })
@@ -687,7 +702,7 @@ tokens:
 	t.Logf("API drift proof: baseline %s stayed in place while file drift was detected and cleared", baseline)
 }
 
-const integrationImage = "simpul-strongswan-integration:latest"
+const defaultIntegrationImage = "simpul-strongswan-integration:latest"
 
 // dockerRunner makes the driver's swanctl calls run inside a peer container.
 type dockerRunner struct {

@@ -97,6 +97,23 @@ From there the same test proves the reconcile and retention behavior end to end.
 
 The peers use strongSwan's kernel-netlink backend, so the host kernel must support ESP: the `esp4` module (loaded on demand) or ESP built in. The test needs a working Docker daemon and permission to run containers with `NET_ADMIN`; it does not need `/dev/net/tun`. IKE, ESP, and swanctl run for real, and ESP encryption happens in the kernel. The test chooses a random `198.18.x.0/24` subnet, mounts a host directory at `/run` to reach the vici socket, and removes its containers and network afterwards.
 
+CI deliberately does not run this test. `.github/workflows/ci.yml` runs only build, vet, gofmt, and the hermetic tests, because a hosted runner is not guaranteed to have kernel ESP.
+
+When the host has no kernel ESP but does have `/dev/net/tun`, build the test-only libipsec variant and point the test at it:
+
+```sh
+docker build --build-arg STRONGSWAN_CONF=strongswan-libipsec.conf \
+  -t simpul-strongswan-integration:libipsec \
+  internal/driver/strongswan/testdata/docker
+
+SIMPUL_DOCKER_TESTS=1 \
+SIMPUL_DOCKER_IMAGE=simpul-strongswan-integration:libipsec \
+SIMPUL_DOCKER_IPSEC=libipsec \
+go test ./internal/driver/strongswan -run Integration -v
+```
+
+This variant loads strongSwan's userland `kernel-libipsec` plugin, so ESP encryption happens in user space and the peers need a TUN device. It exists only to run the test on an ESP-less host; it is not the production configuration and it is not the default test image.
+
 ## CLI
 
 ```
@@ -219,7 +236,7 @@ Exit codes: 0 success, 1 intent, device, drift, or reconcile failure, 2 wrong us
 
 ## HTTP API
 
-`simpul serve --config simpul-serve.yaml` exposes the same intent, plan, apply, drift, and baseline machinery over HTTP. One process serves one intent and one device; the configuration names both.
+`simpul serve --config simpul-serve.yaml` exposes the same intent, plan, apply, drift, and baseline machinery over HTTP. One process serves one intent and one device; the configuration names both. The machine-readable contract is [openapi.yaml](openapi.yaml) (OpenAPI 3.1); `TestOpenAPIDocumentsEveryRoute` compares the router's registered methods, paths, and response statuses with it in both directions, so the document and handlers cannot drift silently.
 
 ```yaml
 listen: "127.0.0.1:8080"
@@ -274,11 +291,11 @@ A `read` token can never apply, even with a valid plan id and reason. The `expir
 | --- | --- | --- | --- |
 | `GET /healthz` | none | `200` liveness | |
 | `GET /readyz` | none | `200` ready | `503` database or intent not ready |
-| `GET /v1/intent` | read | `200` parsed intent and resolved groups | `401` `403` `422` invalid intent `500` unreadable |
-| `POST /v1/plan` | read | `200` plan id, summary, changes, short secret hashes | `401` `403` `422` `500` unreadable intent, `502` device error |
+| `GET /v1/intent` | read | `200` parsed intent and resolved groups | `401` `422` invalid intent `500` unreadable |
+| `POST /v1/plan` | read | `200` plan id, summary, changes, short secret hashes | `401` `422` `500` unreadable intent, `502` device error |
 | `POST /v1/apply` | apply (+ client cert when mTLS is on) | `200` applied or noop | `400` bad body or missing reason, `401`, `403`, `404` unknown plan, `409` stale plan, `422`, `500`, `502` |
-| `GET /v1/drift` | read | `200` drift report, including `baseline:false` when there is none | `401` `403` `500` `502` |
-| `GET /v1/groups/{name}/members` | read | `200` group and its prefixes | `401` `403` `404` unknown group, `422` `500` |
+| `GET /v1/drift` | read | `200` drift report, including `baseline:false` when there is none | `401` `500` `502` |
+| `GET /v1/groups/{name}/members` | read | `200` group and its prefixes | `401` `404` unknown group, `422` `500` |
 | `POST /v1/webhooks/github` | HMAC signature | `200` planned, `202` ignored event/action | `400` `401` bad signature, `413` body too large, `422` `500` `502` `503` webhook not configured |
 
 Wrong methods get `405`. Authentication is checked before plan or body validation, so an unauthorized request never learns whether a plan is stale.
@@ -378,7 +395,7 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - **P0 (done):** intent model, validation, selector resolution, policy rules, initial schema, driver contract, `validate`.
 - **P1 (done):** strongSwan renderer, strongSwan driver, `plan`/`apply`/`observe`, audit log, live Docker verification.
 - **P2 (done):** device snapshots, `drift` against the last applied plan, secret fingerprints, direct-vici health.
-- **P3 (in progress):** automatic `reconcile` with a narrow repair policy and an audit trace, snapshot retention on observe and through `prune`, and the HTTP API with scoped bearer tokens, optional apply mTLS, and a GitHub PR webhook. Still to come: the panel and metrics.
+- **P3 (in progress):** automatic `reconcile` with a narrow repair policy and an audit trace, snapshot retention on observe and through `prune`, and the HTTP API with scoped bearer tokens, optional apply mTLS, and a GitHub PR webhook. The OpenAPI 3.1 contract and CI checks are in place. Still to come: the panel and metrics.
 
 ## Known limitations
 
@@ -396,5 +413,6 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - One `serve` process serves one intent and one device. Tokens are static configuration; there is no token rotation endpoint or rate limiting. Applying needs the same credential environment variables as the CLI, because the driver resolves secret references at apply time.
 - Issued API plan ids live in memory for 15 minutes. A restart invalidates them, and an apply after a restart gets `404`, even for a plan that was valid before. The API plan id binds desired and observed state; the applied-plan baseline stores that API id.
 - The GitHub webhook needs `git` and a local repository checkout at `webhook.repo`; it reads `intent_in_repo` at the PR head commit but never checks out the tree. It only accepts the listed pull_request actions and cannot apply.
-- mTLS gates the apply route; read routes still rely on bearer tokens. When mTLS is disabled the apply route is token-only and says so at startup. There is no panel, metrics endpoint, or OpenAPI document yet.
+- mTLS gates the apply route; read routes still rely on bearer tokens. When mTLS is disabled the apply route is token-only and says so at startup. There is no panel or metrics endpoint yet.
+- CI runs only hermetic checks and never the Docker integration test. Branch protection and the required status check are repository settings that the account owner must configure manually; see the README.
 - The Docker integration peers use strongSwan's kernel-netlink backend, so the host kernel must support ESP (`esp4` loaded or built in). The test no longer needs `/dev/net/tun`.

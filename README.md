@@ -1,5 +1,7 @@
 # simpul
 
+[![CI](https://github.com/restuhaqza/simpul-net/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/restuhaqza/simpul-net/actions/workflows/ci.yml)
+
 Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 added device snapshots, `drift`, secret fingerprints, and daemon health; P3 adds an automatic `reconcile` loop, snapshot retention, and an HTTP API with scoped bearer tokens, optional apply mTLS, and a GitHub PR webhook.
 
 ## Build and test
@@ -11,13 +13,38 @@ go test ./...
 
 The binary is `./simpul` after `go build -o simpul ./cmd/simpul`.
 
+CI runs the same checks on every push to `main` and every pull request. Run them locally before pushing:
+
+```sh
+go build ./... && go vet ./... && test -z "$(gofmt -l .)" && go test ./...
+```
+
+The workflow is `.github/workflows/ci.yml`; it uses `actions/setup-go` with the module cache. It never sets `SIMPUL_DOCKER_TESTS`, because the Docker integration test needs a kernel with ESP support and must stay opt-in.
+
 `go test ./...` is hermetic. The strongSwan driver also has an opt-in test that runs against a real charon in Docker:
 
 ```sh
 SIMPUL_DOCKER_TESTS=1 go test ./internal/driver/strongswan -run Integration -v
 ```
 
-It builds two strongSwan peers, loads an intent on each side, applies one through the driver, and checks the SA, daemon health over vici, secret fingerprinting, and the no-op second apply. The same run proves reconcile: it wipes the daemon's loaded state, repairs it, pings the tunnel to `ESTABLISHED`, and checks that file drift, idle traps, and missing baselines behave as specified. The peers use strongSwan's kernel-netlink backend, so the host kernel needs ESP support (`esp4` or built in); the test needs `NET_ADMIN` containers but not `/dev/net/tun`. See [docs/spec.md](docs/spec.md#integration-test) for details.
+It builds two strongSwan peers, loads an intent on each side, applies one through the driver, and checks the SA, daemon health over vici, secret fingerprinting, and the no-op second apply. The same run proves reconcile: it wipes the daemon's loaded state, repairs it, pings the tunnel to `ESTABLISHED`, and checks that file drift, idle traps, and missing baselines behave as specified. It also runs `simpul serve` against the peer and checks that API drift reads do not move the baseline.
+
+The peers use strongSwan's kernel-netlink backend, so the host kernel needs ESP support: the `esp4` module (loaded on demand) or ESP built in. The test needs `NET_ADMIN` containers but not `/dev/net/tun`. CI deliberately does not run this test. See [docs/spec.md](docs/spec.md#integration-test) for details.
+
+If the host has no kernel ESP but does have `/dev/net/tun`, run the same test with the test-only libipsec image variant:
+
+```sh
+docker build --build-arg STRONGSWAN_CONF=strongswan-libipsec.conf \
+  -t simpul-strongswan-integration:libipsec \
+  internal/driver/strongswan/testdata/docker
+
+SIMPUL_DOCKER_TESTS=1 \
+SIMPUL_DOCKER_IMAGE=simpul-strongswan-integration:libipsec \
+SIMPUL_DOCKER_IPSEC=libipsec \
+go test ./internal/driver/strongswan -run Integration -v
+```
+
+That variant runs strongSwan's userland `kernel-libipsec` backend, which encrypts packets in user space and needs a TUN device. Use it only to run the test on an ESP-less host; the production configuration and the default test image use kernel ESP.
 
 ## Commands
 
@@ -117,6 +144,8 @@ webhook:
 
 `read` tokens can call intent, plan, drift, and group members. `apply` tokens can do those too, and only they may call apply; a read token gets `403`. Missing, unknown, and expired tokens get the same `401` body, so an error cannot reveal whether a token exists. The apply route additionally requires a verified client certificate when mTLS is enabled; when it is disabled, startup logs that apply is token-only.
 
+The OpenAPI 3.1 contract is [docs/openapi.yaml](docs/openapi.yaml). `TestOpenAPIDocumentsEveryRoute` compares the server's registered routes, methods, and response statuses with that document, so a route change without a contract change fails CI.
+
 `POST /v1/plan` returns a plan id that binds the desired config and the observed device state. `POST /v1/apply` requires that id and a non-empty reason. An unknown id is `404`; an id whose device or intent changed is `409`. A successful API apply writes the token name as the audit actor, the plan id, the diff summary, the reason, and `applied` or `noop`, then stores the baseline.
 
 ```sh
@@ -142,6 +171,19 @@ curl -sS -X POST $BASE/v1/webhooks/github \
 ```
 
 The webhook requires a valid HMAC signature; without one it returns `401`, and without a configured secret it returns `503`. It plans the intent stored at the PR head commit (`git show <sha>:<intent_in_repo>`) and never applies. No API response contains a secret value: intent responses carry `psk_ref` references, and plan responses carry only short 12-character value hashes under `secret_hashes`.
+
+## Repository protection (manual)
+
+A repository file cannot enable branch protection. The account owner must set it in the GitHub UI:
+
+1. Open the repository, then **Settings > Rules > Rulesets > New ruleset > New branch ruleset**.
+2. Name it `main protection`, target the default branch, and set enforcement to **Active**.
+3. Enable **Require a pull request before merging** (one approval is a reasonable minimum).
+4. Enable **Require status checks to pass**, then add the CI job **build, vet, format, test**.
+5. Enable **Block force pushes** and restrict branch deletions.
+6. Create the ruleset.
+
+The classic alternative is **Settings > Branches > Add branch protection rule**, targeting `main`, with the same status check and pull-request options. Until the owner configures one of these, the CI badge reports results but does not block a direct push.
 
 ## Layout
 

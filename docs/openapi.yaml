@@ -1,0 +1,545 @@
+openapi: 3.1.0
+info:
+  title: Simpul HTTP API
+  version: 0.3.0
+  description: |
+    HTTP surface for one Simpul intent and one device. Bearer tokens are
+    configured as SHA-256 digests with read or apply scope. The apply route
+    also requires a verified client certificate when mTLS is enabled.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Default simpul serve address
+security:
+  - bearerAuth: []
+tags:
+  - name: health
+  - name: intent
+  - name: plan
+  - name: apply
+  - name: drift
+  - name: groups
+  - name: webhook
+paths:
+  /healthz:
+    get:
+      operationId: getLiveness
+      tags: [health]
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: The process is alive.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Status"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /readyz:
+    get:
+      operationId: getReadiness
+      tags: [health]
+      summary: Readiness probe for the database and intent
+      security: []
+      responses:
+        "200":
+          description: The database responds and the intent is readable and valid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Status"
+        "503":
+          description: The database or intent is not ready.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /v1/intent:
+    get:
+      operationId: getIntent
+      tags: [intent]
+      summary: Read the parsed intent and resolved groups
+      responses:
+        "200":
+          description: The configured intent and its resolved groups.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IntentEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /v1/plan:
+    post:
+      operationId: postPlan
+      tags: [plan]
+      summary: Plan the configured intent against the device
+      description: |
+        The returned plan_id binds the desired configuration to the observed
+        device state. It is required by apply and expires from the server's
+        in-memory cache after 15 minutes.
+      responses:
+        "200":
+          description: A plan with its id, summary, changes, and short secret hashes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Plan"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /v1/apply:
+    post:
+      operationId: postApply
+      tags: [apply]
+      summary: Apply a previously issued plan
+      description: |
+        Requires an apply-scope token. When mtls.enabled, a verified client
+        certificate is also required. The reason and plan_id are mandatory.
+        An unknown plan is 404; a plan whose device or intent changed is 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApplyRequest"
+      responses:
+        "200":
+          description: The plan was applied, or was already satisfied (noop).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApplyResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /v1/drift:
+    get:
+      operationId: getDrift
+      tags: [drift]
+      summary: Compare the device with the last applied plan
+      description: A drift read never moves the applied-plan baseline.
+      responses:
+        "200":
+          description: The drift report. baseline is false when no plan was applied.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Drift"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  "/v1/groups/{name}/members":
+    get:
+      operationId: getGroupMembers
+      tags: [groups]
+      summary: List the prefixes selected into one group
+      parameters:
+        - $ref: "#/components/parameters/GroupName"
+      responses:
+        "200":
+          description: The group and its resolved prefix members.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Group"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /v1/webhooks/github:
+    post:
+      operationId: postGitHubWebhook
+      tags: [webhook]
+      summary: Plan the intent at a pull request head commit
+      description: |
+        Verified with X-Hub-Signature-256 using the configured webhook secret.
+        Only pull_request opened, synchronize, reopened, and ready_for_review
+        actions produce a plan; other deliveries return 202. A webhook plan is
+        informational and is not registered for apply.
+      security: []
+      parameters:
+        - name: X-GitHub-Event
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: X-Hub-Signature-256
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookPayload"
+      responses:
+        "200":
+          description: A plan for the pull request head commit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookResponse"
+        "202":
+          description: The event or action is ignored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Status"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: sha256 token
+      description: |
+        Authorization: Bearer <token>. The server stores only sha256:<hex>
+        digests. Missing, unknown, and expired tokens all return 401.
+    mutualTLS:
+      type: mutualTLS
+      description: |
+        Used by the apply route when mtls.enabled: the client certificate must
+        verify against client_ca_file. Read routes remain bearer-token only.
+  parameters:
+    GroupName:
+      name: name
+      in: path
+      required: true
+      description: Intent group name.
+      schema:
+        type: string
+      example: hq-prod
+  responses:
+    BadRequest:
+      description: The JSON body, plan_id, or reason is invalid.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: Missing, unknown, expired, or invalid credentials.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: The token scope is insufficient or the required client certificate is missing.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: The plan or group does not exist.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: The plan is stale because the device or intent changed.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    PayloadTooLarge:
+      description: The request body exceeds the server limit.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    UnprocessableEntity:
+      description: The intent is not valid.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InternalServerError:
+      description: The intent, store, audit, or baseline operation failed.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    BadGateway:
+      description: The device could not be read or planned.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ServiceUnavailable:
+      description: The webhook or database is not configured or ready.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    MethodNotAllowed:
+      description: The method is not registered for this path.
+      content:
+        text/plain:
+          schema:
+            type: string
+  schemas:
+    Status:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        problems:
+          type: array
+          items:
+            type: string
+    Field:
+      type: object
+      required: [field, before, after]
+      properties:
+        field:
+          type: string
+        before:
+          type: string
+        after:
+          type: string
+    Change:
+      type: object
+      required: [kind, object]
+      properties:
+        kind:
+          type: string
+          enum: [add, update, delete]
+        object:
+          type: string
+        fields:
+          type: array
+          items:
+            $ref: "#/components/schemas/Field"
+    Plan:
+      type: object
+      required: [plan_id, device, summary, changes]
+      properties:
+        plan_id:
+          type: string
+          description: Opaque id binding desired config and observed device state.
+        device:
+          type: string
+        summary:
+          type: string
+        changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/Change"
+        secret_hashes:
+          type: object
+          additionalProperties:
+            type: string
+          description: First 12 characters of each secret-value hash; never a value.
+    ApplyRequest:
+      type: object
+      required: [plan_id, reason]
+      properties:
+        plan_id:
+          type: string
+        reason:
+          type: string
+          minLength: 1
+    ApplyResponse:
+      type: object
+      required: [plan_id, result, summary, audit_id]
+      properties:
+        plan_id:
+          type: string
+        result:
+          type: string
+          enum: [applied, noop]
+        summary:
+          type: string
+        audit_id:
+          type: integer
+          format: int64
+    HealthEntry:
+      type: object
+      required: [name, loaded, state]
+      properties:
+        name:
+          type: string
+        loaded:
+          type: boolean
+        state:
+          type: string
+          enum: [installed, established, absent]
+    Drift:
+      type: object
+      required: [device, baseline, drift, config_matches, changes]
+      properties:
+        device:
+          type: string
+        baseline:
+          type: boolean
+        plan_id:
+          type: string
+        applied_at:
+          type: string
+          format: date-time
+        drift:
+          type: boolean
+        config_matches:
+          type: boolean
+        changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/Change"
+        health:
+          type: array
+          items:
+            $ref: "#/components/schemas/HealthEntry"
+        daemon_deviations:
+          type: array
+          items:
+            type: string
+        health_error:
+          type: string
+    Prefix:
+      type: object
+      required: [name, cidr, site]
+      properties:
+        name:
+          type: string
+        cidr:
+          type: string
+        site:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+    Group:
+      type: object
+      required: [name, owner, selector, members]
+      properties:
+        name:
+          type: string
+        owner:
+          type: string
+        selector:
+          type: string
+        description:
+          type: string
+        members:
+          type: array
+          items:
+            $ref: "#/components/schemas/Prefix"
+    IntentEnvelope:
+      type: object
+      required: [path, intent, groups]
+      properties:
+        path:
+          type: string
+        intent:
+          type: object
+          additionalProperties: true
+          description: Parsed intent with secret references, never secret values.
+        groups:
+          type: array
+          items:
+            $ref: "#/components/schemas/Group"
+    WebhookPayload:
+      type: object
+      required: [action, number, pull_request]
+      properties:
+        action:
+          type: string
+        number:
+          type: integer
+        pull_request:
+          type: object
+          required: [head]
+          properties:
+            head:
+              type: object
+              required: [sha]
+              properties:
+                sha:
+                  type: string
+                ref:
+                  type: string
+        repository:
+          type: object
+          properties:
+            full_name:
+              type: string
+    WebhookResponse:
+      type: object
+      required: [status, commit, pull_request, plan]
+      properties:
+        status:
+          type: string
+          enum: [planned]
+        commit:
+          type: string
+        pull_request:
+          type: integer
+        repository:
+          type: string
+        plan:
+          $ref: "#/components/schemas/Plan"

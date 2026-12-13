@@ -99,20 +99,34 @@ func New(cfg Config) (*Server, error) {
 // Close releases the database handle.
 func (s *Server) Close() error { return s.store.Close() }
 
+// route is one method and pattern registered on the router. routes is the
+// single source for both Handler and the OpenAPI drift test.
+type route struct {
+	Method  string
+	Pattern string
+	Handler http.Handler
+}
+
+func (s *Server) routes() []route {
+	return []route{
+		{http.MethodGet, "/healthz", http.HandlerFunc(s.handleLiveness)},
+		{http.MethodGet, "/readyz", http.HandlerFunc(s.handleReadiness)},
+		{http.MethodGet, "/v1/intent", s.requireRead(http.HandlerFunc(s.handleIntent))},
+		{http.MethodPost, "/v1/plan", s.requireRead(http.HandlerFunc(s.handlePlan))},
+		{http.MethodGet, "/v1/drift", s.requireRead(http.HandlerFunc(s.handleDrift))},
+		{http.MethodGet, "/v1/groups/{name}/members", s.requireRead(http.HandlerFunc(s.handleGroupMembers))},
+		{http.MethodPost, "/v1/apply", s.requireApply(http.HandlerFunc(s.handleApply))},
+		{http.MethodPost, "/v1/webhooks/github", http.HandlerFunc(s.handleGitHubWebhook)},
+	}
+}
+
 // Handler builds the HTTP routes. It is exported so tests and embedders can
 // serve it with httptest.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-
-	mux.HandleFunc("GET /healthz", s.handleLiveness)
-	mux.HandleFunc("GET /readyz", s.handleReadiness)
-	mux.Handle("GET /v1/intent", s.requireRead(http.HandlerFunc(s.handleIntent)))
-	mux.Handle("POST /v1/plan", s.requireRead(http.HandlerFunc(s.handlePlan)))
-	mux.Handle("GET /v1/drift", s.requireRead(http.HandlerFunc(s.handleDrift)))
-	mux.Handle("GET /v1/groups/{name}/members", s.requireRead(http.HandlerFunc(s.handleGroupMembers)))
-	mux.Handle("POST /v1/apply", s.requireApply(http.HandlerFunc(s.handleApply)))
-	mux.HandleFunc("POST /v1/webhooks/github", s.handleGitHubWebhook)
-
+	for _, route := range s.routes() {
+		mux.Handle(route.Method+" "+route.Pattern, route.Handler)
+	}
 	return mux
 }
 

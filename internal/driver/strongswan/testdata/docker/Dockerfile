@@ -1,12 +1,10 @@
 # A strongSwan peer for the opt-in driver integration test.
 #
-# The orb and CI kernels this test runs on may not build ESP into the kernel
-# (CONFIG_INET_ESP=n), so the peer uses strongSwan's userland IPsec backend
-# (kernel-libipsec). It still runs a real charon: IKE, ESP, rekeying, and
-# swanctl all behave as on a gateway, only the packet encryption happens in
-# user space. That backend requires the kernel-netlink plugin for routing, so
-# both plugins are loaded; kernel-libipsec must come first to own the IPsec
-# backend.
+# The default image uses strongSwan's kernel-netlink backend, so the host
+# kernel must support ESP (the esp4 module or ESP built in). On a host without
+# kernel ESP, build with STRONGSWAN_CONF=strongswan-libipsec.conf and pass
+# SIMPUL_DOCKER_IPSEC=libipsec to the test. That variant uses userland IPsec
+# and needs /dev/net/tun; it is for testing only, never production.
 FROM debian:trixie
 
 RUN apt-get update \
@@ -21,7 +19,8 @@ RUN apt-get update \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY strongswan.conf /etc/strongswan.conf
+ARG STRONGSWAN_CONF=strongswan.conf
+COPY ${STRONGSWAN_CONF} /etc/strongswan.conf
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
