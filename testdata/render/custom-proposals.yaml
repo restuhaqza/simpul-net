@@ -1,0 +1,49 @@
+# A tunnel that overrides the default IKE and ESP proposals.
+
+devices:
+  - name: edge-a
+    site: site-a
+    address: 192.0.2.10
+  - name: edge-b
+    site: site-b
+    address: 192.0.2.20
+
+prefixes:
+  - name: a-lan
+    cidr: 10.1.0.0/24
+    site: site-a
+    tags: [prod]
+  - name: b-lan
+    cidr: 10.2.0.0/24
+    site: site-b
+    tags: [prod]
+
+groups:
+  - name: a-net
+    owner: network-team
+    selector: site:site-a
+  - name: b-net
+    owner: network-team
+    selector: site:site-b
+
+tunnels:
+  - name: edge-a-b
+    psk_ref: env:EDGE_AB_PSK
+    ike_proposals: [aes128-sha256-modp3072]
+    esp_proposals: [aes128gcm16-sha256-ecp384]
+    terminations:
+      - device: edge-a
+        address: 192.0.2.10
+        role: active
+      - device: edge-b
+        address: 192.0.2.20
+        role: passive
+
+policies:
+  - name: a-to-b
+    order: 10
+    action: allow
+    source: a-net
+    destination: b-net
+    services: [tcp/443]
+    tunnel: edge-a-b

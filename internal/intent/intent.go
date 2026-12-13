@@ -51,11 +51,14 @@ type Group struct {
 }
 
 // Tunnel is an IPsec tunnel. Every tunnel needs exactly two terminations, one
-// per end.
+// per end. IKE and ESP proposals can be overridden per tunnel; otherwise the
+// renderer applies its defaults.
 type Tunnel struct {
 	Name         string        `yaml:"name"`
 	Terminations []Termination `yaml:"terminations"`
 	PSKRef       string        `yaml:"psk_ref,omitempty"`
+	IKEProposals []string      `yaml:"ike_proposals,omitempty"`
+	ESPProposals []string      `yaml:"esp_proposals,omitempty"`
 }
 
 // Termination binds one end of a tunnel to a device and its local address.

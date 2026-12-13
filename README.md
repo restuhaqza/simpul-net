@@ -1,42 +1,47 @@
 # simpul
 
-Simpul adalah tool manajemen policy VPN IPsec berbasis kode: definisi policy disimpan sebagai konfigurasi yang bisa di-review dan di-version control, lalu diterapkan oleh satu binary tanpa runtime tambahan. Proyek ini masih tahap awal (fase P0: model intent, validasi, dan resolusi grup), jadi struktur, perintah, dan format konfigurasi masih bisa berubah.
+Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: phase P1 covers intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log.
 
-## Build dan uji
+## Build and test
 
 ```sh
 go build ./...
 go test ./...
 ```
 
-Binary ada di `./simpul` setelah `go build -o simpul ./cmd/simpul`.
+The binary is `./simpul` after `go build -o simpul ./cmd/simpul`.
 
-## Perintah
+## Commands
 
 ```sh
-simpul validate testdata/intent.yaml   # validasi intent dan tampilkan resolusi grup
-simpul version                         # cetak versi
+simpul validate testdata/intent.yaml                    # check the intent, print group resolution
+simpul plan testdata/intent.yaml --config ./swanctl.conf # show what apply would change
+simpul apply testdata/intent.yaml --reason "..." --config ./swanctl.conf
+simpul observe --config ./swanctl.conf                   # show what the device enforces
+simpul version
 ```
 
-`validate` melaporkan referensi yang menggantung (policy ke grup yang tidak ada,
-tunnel tanpa dua termination, termination ke device yang tidak ada), aturan policy
-bawaan, dan grup yang selectornya tidak memilih prefix apa pun. Kode keluar 0 bila
-valid, 1 bila ada masalah, 2 bila pemakaian perintah salah.
+`validate` reports dangling references (a policy to a missing group, a tunnel without exactly two terminations, a termination to a missing device), the built-in policy rules, and any group whose selector matches no prefix. It exits 0 when the intent is valid, 1 when it is not, and 2 on wrong usage.
 
-## Struktur
+`apply` requires `--reason`, writes the rendered `swanctl.conf`, keeps the previous file as `<path>.bak`, reloads strongSwan with `swanctl --load-all --file <path>`, and verifies the result. Applying the same intent twice changes nothing the second time and is recorded as `noop` in the audit log. Use `--dry-run` to stop after the plan.
+
+Secrets never enter the repository or a rendered file: `psk_ref: env:NAME` is emitted as `secret = "%env:NAME%"`, and the value stays in the environment.
+
+## Layout
 
 ```
-cmd/simpul        CLI: validate, version
-internal/intent   tipe intent, loader YAML, validasi referensi silang
-internal/resolve  bahasa selector grup dan resolusi prefix
-internal/policy   aturan bawaan yang bisa diuji tanpa perangkat
-internal/store    SQLite (modernc.org/sqlite) dan migrasi skema
-internal/driver   kontrak Read/Plan/Apply dan implementasi fake
-internal/render   kerangka renderer perangkat (TODO)
-internal/api      kerangka API HTTP (TODO)
-internal/audit    kerangka jejak audit (TODO)
-testdata          contoh intent dan golden file resolusi
-docs/spec.md      ringkasan spesifikasi
+cmd/simpul                   CLI: validate, plan, apply, observe, version
+internal/intent              intent types, YAML loader, cross-reference checks
+internal/resolve             group selector language and prefix resolution
+internal/policy              built-in rules that need no device
+internal/render              intent to swanctl.conf, with golden-file tests
+internal/driver              Driver contract, structural diff, fake driver
+internal/driver/strongswan   swanctl.conf parser, file writer, reload, verify
+internal/store               SQLite schema, migrations, audit log
+internal/api                 HTTP API skeleton (TODO)
+internal/audit               audit event types (TODO)
+testdata                     intent examples, render goldens, resolution golden
+docs/spec.md                 specification summary
 ```
 
-Spesifikasi dan aturan lengkap ada di [docs/spec.md](docs/spec.md).
+The full specification summary is in [docs/spec.md](docs/spec.md).

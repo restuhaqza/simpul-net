@@ -2,180 +2,80 @@ package driver
 
 import (
 	"context"
-	"fmt"
 	"sync"
 )
 
-// Fake is an in-memory Driver for tests. It keeps a state, computes plans
-// against it, and remembers the plans it applied.
+// Fake is an in-memory driver that stands in for a device, so the whole plan
+// and apply flow can be tested without hardware. It holds state only because
+// it plays the part of the device; a real driver keeps none.
 type Fake struct {
 	mu      sync.Mutex
-	state   State
-	applied []Plan
+	state   Config
 	failErr error
+	applied []Diff
 }
 
-// NewFake returns a driver that starts with the given state.
-func NewFake(initial State) *Fake {
-	return &Fake{state: cloneState(initial)}
+// NewFake returns a fake device that starts in the given state.
+func NewFake(initial Config) *Fake {
+	return &Fake{state: cloneConfig(initial)}
 }
 
-// FailWith makes every subsequent call return err, to exercise error paths.
+// Name implements Driver.
+func (f *Fake) Name() string { return "fake" }
+
+// FailWith makes every call return err, to exercise error paths.
 func (f *Fake) FailWith(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failErr = err
 }
 
-// Read returns a copy of the current state.
-func (f *Fake) Read(ctx context.Context) (State, error) {
+// Read returns a copy of the fake device's state.
+func (f *Fake) Read(ctx context.Context, _ Device) (Observed, error) {
 	if err := ctx.Err(); err != nil {
-		return State{}, err
+		return Observed{}, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failErr != nil {
-		return State{}, f.failErr
+		return Observed{}, f.failErr
 	}
-	return cloneState(f.state), nil
+	return cloneConfig(f.state), nil
 }
 
-// Plan lists the removals and additions that turn the current state into the
-// desired one. A policy whose definition changed is planned as a removal
-// followed by an addition.
-func (f *Fake) Plan(ctx context.Context, desired State) (Plan, error) {
+// Plan diffs the fake device's state against want.
+func (f *Fake) Plan(ctx context.Context, device Device, want Desired) (Diff, error) {
+	observed, err := f.Read(ctx, device)
+	if err != nil {
+		return Diff{}, err
+	}
+	diff := Compare(observed, want)
+	diff.Device = device
+	return diff, nil
+}
+
+// Apply stores the desired state when the diff is not empty. An empty diff or
+// a dry run changes nothing.
+func (f *Fake) Apply(ctx context.Context, _ Device, diff Diff, opts ApplyOpts) error {
 	if err := ctx.Err(); err != nil {
-		return Plan{}, err
+		return err
+	}
+	if opts.DryRun || diff.Empty() {
+		return nil
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failErr != nil {
-		return Plan{}, f.failErr
+		return f.failErr
 	}
-
-	current := make(map[string]Policy, len(f.state.Policies))
-	for _, policy := range f.state.Policies {
-		current[policy.Name] = policy
-	}
-
-	var plan Plan
-	for _, policy := range f.state.Policies {
-		wanted, ok := findPolicy(desired.Policies, policy.Name)
-		if !ok || !samePolicy(policy, wanted) {
-			plan.Changes = append(plan.Changes, Change{Kind: ChangeRemove, Policy: policy})
-		}
-	}
-	for _, policy := range desired.Policies {
-		existing, ok := current[policy.Name]
-		if !ok || !samePolicy(existing, policy) {
-			plan.Changes = append(plan.Changes, Change{Kind: ChangeAdd, Policy: policy})
-		}
-	}
-	return plan, nil
+	f.state = diff.Want()
+	f.applied = append(f.applied, diff)
+	return nil
 }
 
-// Apply records the plan and updates the state. It refuses a change it cannot
-// apply rather than silently ignoring it.
-func (f *Fake) Apply(ctx context.Context, plan Plan) (State, error) {
-	if err := ctx.Err(); err != nil {
-		return State{}, err
-	}
+// Applied returns the diffs the fake device has applied.
+func (f *Fake) Applied() []Diff {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.failErr != nil {
-		return State{}, f.failErr
-	}
-
-	for _, change := range plan.Changes {
-		switch change.Kind {
-		case ChangeAdd:
-			f.state.Policies = upsertPolicy(f.state.Policies, clonePolicy(change.Policy))
-		case ChangeRemove:
-			f.state.Policies = deletePolicy(f.state.Policies, change.Policy.Name)
-		default:
-			return State{}, fmt.Errorf("fake driver: unknown change kind %q", change.Kind)
-		}
-	}
-
-	f.applied = append(f.applied, ClonePlan(plan))
-	return cloneState(f.state), nil
-}
-
-// Applied returns copies of the plans applied so far.
-func (f *Fake) Applied() []Plan {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]Plan, len(f.applied))
-	for i, plan := range f.applied {
-		out[i] = ClonePlan(plan)
-	}
-	return out
-}
-
-// ClonePlan deep copies a plan so callers cannot mutate driver history.
-func ClonePlan(plan Plan) Plan {
-	cloned := Plan{Changes: make([]Change, len(plan.Changes))}
-	for i, change := range plan.Changes {
-		cloned.Changes[i] = change
-		cloned.Changes[i].Policy = clonePolicy(change.Policy)
-	}
-	return cloned
-}
-
-func clonePolicy(policy Policy) Policy {
-	cloned := policy
-	cloned.Services = append([]string(nil), policy.Services...)
-	return cloned
-}
-
-func cloneState(state State) State {
-	cloned := State{Policies: make([]Policy, len(state.Policies))}
-	for i, policy := range state.Policies {
-		cloned.Policies[i] = clonePolicy(policy)
-	}
-	return cloned
-}
-
-func findPolicy(policies []Policy, name string) (Policy, bool) {
-	for _, policy := range policies {
-		if policy.Name == name {
-			return policy, true
-		}
-	}
-	return Policy{}, false
-}
-
-func samePolicy(a, b Policy) bool {
-	if a.Name != b.Name || a.Source != b.Source || a.Destination != b.Destination {
-		return false
-	}
-	if len(a.Services) != len(b.Services) {
-		return false
-	}
-	for i := range a.Services {
-		if a.Services[i] != b.Services[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func upsertPolicy(policies []Policy, policy Policy) []Policy {
-	for i := range policies {
-		if policies[i].Name == policy.Name {
-			policies[i] = policy
-			return policies
-		}
-	}
-	return append(policies, policy)
-}
-
-func deletePolicy(policies []Policy, name string) []Policy {
-	out := policies[:0]
-	for _, policy := range policies {
-		if policy.Name != name {
-			out = append(out, policy)
-		}
-	}
-	return out
+	return append([]Diff(nil), f.applied...)
 }

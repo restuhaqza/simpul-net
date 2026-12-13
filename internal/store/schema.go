@@ -83,6 +83,14 @@ var migrations = [][]string{
 		`CREATE INDEX idx_terminations_tunnel ON terminations(tunnel_id)`,
 		`CREATE INDEX idx_policies_order ON policies("order")`,
 	},
+	{
+		// Apply records carry the plan they came from, the operator's reason,
+		// and the outcome, on top of who and when.
+		`ALTER TABLE audit_log ADD COLUMN plan_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE audit_log ADD COLUMN reason TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE audit_log ADD COLUMN summary TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE audit_log ADD COLUMN result TEXT NOT NULL DEFAULT ''`,
+	},
 }
 
 // SchemaVersion reports the applied schema version.

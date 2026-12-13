@@ -93,7 +93,7 @@ policies:
     source: hq-prod
     destination: branch-office
     services: [udp/53, tcp/80]
-    tunnel: hq-branch-primary
+    tunnel: hq-branch-backup
   - name: default-deny
     order: 30
     action: deny

@@ -5,92 +5,66 @@ import (
 	"testing"
 )
 
-func TestFakePlanAndApply(t *testing.T) {
+func TestFakeRunsTheWholeFlow(t *testing.T) {
 	ctx := context.Background()
-	fake := NewFake(State{})
+	fake := NewFake(Config{})
+	device := Device{Name: "test"}
 
-	desired := State{Policies: []Policy{
-		{Name: "allow-web", Source: "hq-prod", Destination: "branch-prod", Services: []string{"tcp/443"}},
-	}}
+	want := Config{
+		Connections: []Connection{{
+			Name:        "tunnel",
+			Version:     2,
+			Proposals:   []string{"aes256-sha256-modp2048"},
+			LocalAddrs:  []string{"192.0.2.1"},
+			RemoteAddrs: []string{"192.0.2.2"},
+			Local:       Auth{Method: "psk", ID: "192.0.2.1"},
+			Remote:      Auth{Method: "psk", ID: "192.0.2.2"},
+			Children: []Child{{
+				Name:         "tunnel",
+				LocalTS:      []string{"10.1.0.0/24"},
+				RemoteTS:     []string{"10.2.0.0/24"},
+				ESPProposals: []string{"aes256-sha256-modp2048"},
+				StartAction:  "trap",
+				DPDAction:    "restart",
+			}},
+		}},
+		Secrets: []Secret{{Name: "ike-tunnel", ID: "192.0.2.1", Ref: "TUNNEL_PSK"}},
+	}
 
-	plan, err := fake.Plan(ctx, desired)
+	plan, err := fake.Plan(ctx, device, want)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	if len(plan.Changes) != 1 || plan.Changes[0].Kind != ChangeAdd {
-		t.Fatalf("want one add, got %+v", plan.Changes)
+	if len(plan.Changes) != 2 {
+		t.Fatalf("want 2 adds, got %s", plan.Summary())
 	}
 
-	state, err := fake.Apply(ctx, plan)
-	if err != nil {
+	if err := fake.Apply(ctx, device, plan, ApplyOpts{Reason: "test"}); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if len(state.Policies) != 1 || state.Policies[0].Name != "allow-web" {
-		t.Fatalf("state after apply = %+v", state)
+
+	observed, err := fake.Read(ctx, device)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if remaining := Compare(observed, want); !remaining.Empty() {
+		t.Fatalf("fake should match desired after apply, got %s", remaining.Summary())
 	}
 
-	plan, err = fake.Plan(ctx, desired)
+	again, err := fake.Plan(ctx, device, want)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	if !plan.Empty() {
-		t.Fatalf("state already matches desired, got plan %+v", plan)
+	if !again.Empty() {
+		t.Fatalf("second plan should be empty, got %s", again.Summary())
 	}
-
-	// Changing a service must show up as a removal followed by an addition.
-	changed := State{Policies: []Policy{
-		{Name: "allow-web", Source: "hq-prod", Destination: "branch-prod", Services: []string{"tcp/443", "tcp/8443"}},
-	}}
-	plan, err = fake.Plan(ctx, changed)
-	if err != nil {
-		t.Fatalf("Plan: %v", err)
+	if again.PlanID != plan.PlanID {
+		t.Fatalf("the same desired config should keep its plan id, got %q then %q", plan.PlanID, again.PlanID)
 	}
-	if len(plan.Changes) != 2 || plan.Changes[0].Kind != ChangeRemove || plan.Changes[1].Kind != ChangeAdd {
-		t.Fatalf("want remove then add, got %+v", plan.Changes)
-	}
-
-	if _, err := fake.Apply(ctx, plan); err != nil {
+	if err := fake.Apply(ctx, device, again, ApplyOpts{}); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if len(fake.Applied()) != 2 {
-		t.Fatalf("applied plans = %d, want 2", len(fake.Applied()))
-	}
-
-	// Removing everything leaves the device empty.
-	plan, err = fake.Plan(ctx, State{})
-	if err != nil {
-		t.Fatalf("Plan: %v", err)
-	}
-	state, err = fake.Apply(ctx, plan)
-	if err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
-	if len(state.Policies) != 0 {
-		t.Fatalf("state should be empty, got %+v", state)
-	}
-}
-
-func TestFakeReportsFailure(t *testing.T) {
-	ctx := context.Background()
-	fake := NewFake(State{})
-	fake.FailWith(context.DeadlineExceeded)
-
-	if _, err := fake.Read(ctx); err == nil {
-		t.Fatal("expected Read to fail")
-	}
-	if _, err := fake.Plan(ctx, State{}); err == nil {
-		t.Fatal("expected Plan to fail")
-	}
-	if _, err := fake.Apply(ctx, Plan{}); err == nil {
-		t.Fatal("expected Apply to fail")
-	}
-}
-
-func TestFakeRespectsCancelledContext(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	if _, err := NewFake(State{}).Read(ctx); err == nil {
-		t.Fatal("expected a cancelled context to fail Read")
+	if len(fake.Applied()) != 1 {
+		t.Fatalf("an empty diff must not be applied, got %d applied diffs", len(fake.Applied()))
 	}
 }

@@ -1,51 +1,353 @@
-// Package driver defines how Simpul talks to the device that enforces a
-// policy: read what is there, plan the difference, then apply it.
+// Package driver defines the contract between Simpul and the device that
+// enforces policy: read what is there, plan the difference, then apply it.
+//
+// Drivers keep no state of their own; everything Simpul knows lives in the
+// store. Apply consumes a planned diff and must be idempotent, so running it
+// twice against the same state is safe.
 package driver
 
-import "context"
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+)
 
-// Policy is one rendered policy rule as the device sees it.
-type Policy struct {
-	Name        string
-	Source      string
-	Destination string
-	Services    []string
+// Device identifies the target a driver talks to.
+type Device struct {
+	Name    string
+	Address string
 }
 
-// State is what a device currently enforces.
-type State struct {
-	Policies []Policy
+// Config is the vendor-neutral shape of the state a device enforces: IPsec
+// connections and the secrets they reference.
+type Config struct {
+	Connections []Connection `json:"connections"`
+	Secrets     []Secret     `json:"secrets"`
 }
 
-// ChangeKind is why a change appears in a plan.
+// Desired is the state Simpul wants a device to enforce.
+type Desired = Config
+
+// Observed is the state a device reports.
+type Observed = Config
+
+// Connection is one IPsec connection with its traffic selectors.
+type Connection struct {
+	Name        string   `json:"name"`
+	Version     int      `json:"version"`
+	Proposals   []string `json:"proposals"`
+	LocalAddrs  []string `json:"local_addrs"`
+	RemoteAddrs []string `json:"remote_addrs"`
+	Local       Auth     `json:"local"`
+	Remote      Auth     `json:"remote"`
+	Children    []Child  `json:"children"`
+}
+
+// Auth is how one end of a connection proves itself.
+type Auth struct {
+	Method string `json:"method"`
+	ID     string `json:"id"`
+}
+
+// Child is one traffic selector pair negotiated inside a connection.
+type Child struct {
+	Name         string   `json:"name"`
+	LocalTS      []string `json:"local_ts"`
+	RemoteTS     []string `json:"remote_ts"`
+	ESPProposals []string `json:"esp_proposals"`
+	StartAction  string   `json:"start_action"`
+	DPDAction    string   `json:"dpd_action"`
+}
+
+// Secret references a credential. Ref names where the value is fetched from;
+// the value itself never lives in a Config.
+type Secret struct {
+	Name string `json:"name"`
+	ID   string `json:"id"`
+	Ref  string `json:"ref"`
+}
+
+// ChangeKind is what a change does to one object.
 type ChangeKind string
 
 const (
 	ChangeAdd    ChangeKind = "add"
-	ChangeRemove ChangeKind = "remove"
+	ChangeUpdate ChangeKind = "update"
+	ChangeDelete ChangeKind = "delete"
 )
 
-// Change is one unit of work for a device.
+// FieldDiff is one attribute that differs between observed and desired.
+type FieldDiff struct {
+	Field  string
+	Before string
+	After  string
+}
+
+// Change is one object to add, update, or delete.
 type Change struct {
 	Kind   ChangeKind
-	Policy Policy
+	Object string
+	Fields []FieldDiff
 }
 
-// Plan is the difference between the device and the desired state.
-type Plan struct {
+// Diff is a plan: the changes that turn observed state into desired state,
+// plus the desired state Apply needs to write.
+type Diff struct {
+	PlanID  string
+	Device  Device
 	Changes []Change
+
+	want Config
 }
 
-// Empty reports whether applying the plan would change nothing.
-func (p Plan) Empty() bool { return len(p.Changes) == 0 }
+// Empty reports whether applying the diff would change nothing.
+func (d Diff) Empty() bool { return len(d.Changes) == 0 }
 
-// Driver is implemented once per supported device family. Every method takes a
-// context so callers can cancel a slow device.
+// Want returns a copy of the desired state this diff was planned from.
+func (d Diff) Want() Config { return cloneConfig(d.want) }
+
+// Summary renders the diff as one line suitable for a log or an audit row.
+func (d Diff) Summary() string {
+	if d.Empty() {
+		return "no changes"
+	}
+	parts := make([]string, len(d.Changes))
+	for i, change := range d.Changes {
+		part := fmt.Sprintf("%s %s", change.Kind, change.Object)
+		if len(change.Fields) > 0 {
+			names := make([]string, len(change.Fields))
+			for j, field := range change.Fields {
+				names[j] = field.Field
+			}
+			part += " (" + strings.Join(names, ", ") + ")"
+		}
+		parts[i] = part
+	}
+	return strings.Join(parts, "; ")
+}
+
+// Driver is implemented once per device family. It keeps no state: Read is the
+// only way it learns what a device enforces.
 type Driver interface {
+	// Name identifies the driver, for example "strongswan".
+	Name() string
 	// Read returns what the device currently enforces.
-	Read(ctx context.Context) (State, error)
-	// Plan compares the device with desired and returns the changes needed.
-	Plan(ctx context.Context, desired State) (Plan, error)
-	// Apply sends the plan and returns the resulting state.
-	Apply(ctx context.Context, plan Plan) (State, error)
+	Read(ctx context.Context, device Device) (Observed, error)
+	// Plan compares observed state with want and returns the changes needed.
+	Plan(ctx context.Context, device Device, want Desired) (Diff, error)
+	// Apply makes the device enforce the diff. Running it twice with the same
+	// diff must be safe: an empty diff changes nothing.
+	Apply(ctx context.Context, device Device, diff Diff, opts ApplyOpts) error
+}
+
+// ApplyOpts carries per-apply options that are not part of the plan.
+type ApplyOpts struct {
+	// DryRun stops after planning; Apply changes nothing.
+	DryRun bool
+	// Reason is the operator's explanation for this apply. Drivers may log
+	// it, and the caller records it in the audit log.
+	Reason string
+}
+
+// Compare returns the diff that turns observed into want.
+func Compare(observed, want Config) Diff {
+	diff := Diff{PlanID: Fingerprint(want), want: cloneConfig(want)}
+
+	observedConns := connectionsByName(observed.Connections)
+	wantConns := connectionsByName(want.Connections)
+	for _, name := range sortedNames(observedConns, wantConns) {
+		before, beforeOK := observedConns[name]
+		after, afterOK := wantConns[name]
+		switch {
+		case !afterOK:
+			diff.Changes = append(diff.Changes, Change{Kind: ChangeDelete, Object: "connection " + name})
+		case !beforeOK:
+			diff.Changes = append(diff.Changes, Change{Kind: ChangeAdd, Object: "connection " + name})
+		default:
+			if fields := connectionFields(before, after); len(fields) > 0 {
+				diff.Changes = append(diff.Changes, Change{Kind: ChangeUpdate, Object: "connection " + name, Fields: fields})
+			}
+		}
+	}
+
+	observedSecrets := secretsByName(observed.Secrets)
+	wantSecrets := secretsByName(want.Secrets)
+	for _, name := range sortedNames(observedSecrets, wantSecrets) {
+		before, beforeOK := observedSecrets[name]
+		after, afterOK := wantSecrets[name]
+		switch {
+		case !afterOK:
+			diff.Changes = append(diff.Changes, Change{Kind: ChangeDelete, Object: "secret " + name})
+		case !beforeOK:
+			diff.Changes = append(diff.Changes, Change{Kind: ChangeAdd, Object: "secret " + name})
+		default:
+			var fields []FieldDiff
+			if before.ID != after.ID {
+				fields = append(fields, FieldDiff{Field: "id", Before: before.ID, After: after.ID})
+			}
+			if before.Ref != after.Ref {
+				fields = append(fields, FieldDiff{Field: "ref", Before: before.Ref, After: after.Ref})
+			}
+			if len(fields) > 0 {
+				diff.Changes = append(diff.Changes, Change{Kind: ChangeUpdate, Object: "secret " + name, Fields: fields})
+			}
+		}
+	}
+
+	sort.SliceStable(diff.Changes, func(i, j int) bool {
+		left, right := diff.Changes[i], diff.Changes[j]
+		if kindRank(left.Kind) != kindRank(right.Kind) {
+			return kindRank(left.Kind) < kindRank(right.Kind)
+		}
+		return left.Object < right.Object
+	})
+	return diff
+}
+
+// Fingerprint is a stable identifier for a desired config. Two applies of the
+// same config share a plan id, which makes the audit log easy to correlate.
+func Fingerprint(cfg Config) string {
+	canonical := canonicalConfig(cfg)
+	encoded, err := json.Marshal(canonical)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:8])
+}
+
+func canonicalConfig(cfg Config) Config {
+	canonical := cloneConfig(cfg)
+	sort.SliceStable(canonical.Connections, func(i, j int) bool {
+		return canonical.Connections[i].Name < canonical.Connections[j].Name
+	})
+	sort.SliceStable(canonical.Secrets, func(i, j int) bool {
+		return canonical.Secrets[i].Name < canonical.Secrets[j].Name
+	})
+	return canonical
+}
+
+func kindRank(kind ChangeKind) int {
+	switch kind {
+	case ChangeDelete:
+		return 0
+	case ChangeUpdate:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func connectionsByName(connections []Connection) map[string]Connection {
+	byName := make(map[string]Connection, len(connections))
+	for _, connection := range connections {
+		byName[connection.Name] = connection
+	}
+	return byName
+}
+
+func secretsByName(secrets []Secret) map[string]Secret {
+	byName := make(map[string]Secret, len(secrets))
+	for _, secret := range secrets {
+		byName[secret.Name] = secret
+	}
+	return byName
+}
+
+func sortedNames[T any](left, right map[string]T) []string {
+	seen := make(map[string]struct{}, len(left)+len(right))
+	for name := range left {
+		seen[name] = struct{}{}
+	}
+	for name := range right {
+		seen[name] = struct{}{}
+	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func connectionFields(before, after Connection) []FieldDiff {
+	var fields []FieldDiff
+	add := func(name, before, after string) {
+		if before != after {
+			fields = append(fields, FieldDiff{Field: name, Before: before, After: after})
+		}
+	}
+
+	add("version", strconv.Itoa(before.Version), strconv.Itoa(after.Version))
+	add("proposals", strings.Join(before.Proposals, ", "), strings.Join(after.Proposals, ", "))
+	add("local_addrs", strings.Join(before.LocalAddrs, ", "), strings.Join(after.LocalAddrs, ", "))
+	add("remote_addrs", strings.Join(before.RemoteAddrs, ", "), strings.Join(after.RemoteAddrs, ", "))
+	add("local.auth", before.Local.Method, after.Local.Method)
+	add("local.id", before.Local.ID, after.Local.ID)
+	add("remote.auth", before.Remote.Method, after.Remote.Method)
+	add("remote.id", before.Remote.ID, after.Remote.ID)
+
+	return append(fields, childFields(before.Children, after.Children)...)
+}
+
+func childFields(before, after []Child) []FieldDiff {
+	beforeByName := make(map[string]Child, len(before))
+	for _, child := range before {
+		beforeByName[child.Name] = child
+	}
+	afterByName := make(map[string]Child, len(after))
+	for _, child := range after {
+		afterByName[child.Name] = child
+	}
+
+	var fields []FieldDiff
+	for _, name := range sortedNames(beforeByName, afterByName) {
+		old, oldOK := beforeByName[name]
+		current, currentOK := afterByName[name]
+		field := "children." + name
+		switch {
+		case !oldOK:
+			fields = append(fields, FieldDiff{Field: field, Before: "-", After: "present"})
+		case !currentOK:
+			fields = append(fields, FieldDiff{Field: field, Before: "present", After: "-"})
+		default:
+			add := func(attribute, before, after string) {
+				if before != after {
+					fields = append(fields, FieldDiff{Field: field + "." + attribute, Before: before, After: after})
+				}
+			}
+			add("local_ts", strings.Join(old.LocalTS, ", "), strings.Join(current.LocalTS, ", "))
+			add("remote_ts", strings.Join(old.RemoteTS, ", "), strings.Join(current.RemoteTS, ", "))
+			add("esp_proposals", strings.Join(old.ESPProposals, ", "), strings.Join(current.ESPProposals, ", "))
+			add("start_action", old.StartAction, current.StartAction)
+			add("dpd_action", old.DPDAction, current.DPDAction)
+		}
+	}
+	return fields
+}
+
+func cloneConfig(cfg Config) Config {
+	cloned := Config{
+		Connections: make([]Connection, len(cfg.Connections)),
+		Secrets:     append([]Secret(nil), cfg.Secrets...),
+	}
+	for i, connection := range cfg.Connections {
+		cloned.Connections[i] = connection
+		cloned.Connections[i].Proposals = append([]string(nil), connection.Proposals...)
+		cloned.Connections[i].LocalAddrs = append([]string(nil), connection.LocalAddrs...)
+		cloned.Connections[i].RemoteAddrs = append([]string(nil), connection.RemoteAddrs...)
+		cloned.Connections[i].Children = make([]Child, len(connection.Children))
+		for j, child := range connection.Children {
+			cloned.Connections[i].Children[j] = child
+			cloned.Connections[i].Children[j].LocalTS = append([]string(nil), child.LocalTS...)
+			cloned.Connections[i].Children[j].RemoteTS = append([]string(nil), child.RemoteTS...)
+			cloned.Connections[i].Children[j].ESPProposals = append([]string(nil), child.ESPProposals...)
+		}
+	}
+	return cloned
 }

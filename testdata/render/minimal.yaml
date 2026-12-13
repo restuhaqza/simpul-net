@@ -1,0 +1,47 @@
+# A minimal intent: one tunnel between a hub and a spoke, used by one policy.
+
+devices:
+  - name: hub-fw
+    site: hub
+    address: 10.0.0.1
+  - name: spoke-fw
+    site: spoke
+    address: 10.0.0.2
+
+prefixes:
+  - name: hub-net
+    cidr: 172.16.0.0/16
+    site: hub
+    tags: [core]
+  - name: spoke-net
+    cidr: 192.168.0.0/16
+    site: spoke
+    tags: [core]
+
+groups:
+  - name: hub-core
+    owner: network-team
+    selector: site:hub AND tag:core
+  - name: spoke-core
+    owner: network-team
+    selector: site:spoke AND tag:core
+
+tunnels:
+  - name: hub-spoke
+    psk_ref: env:HUB_SPOKE_PSK
+    terminations:
+      - device: hub-fw
+        address: 10.0.0.1
+        role: active
+      - device: spoke-fw
+        address: 10.0.0.2
+        role: passive
+
+policies:
+  - name: hub-to-spoke
+    order: 10
+    action: allow
+    source: hub-core
+    destination: spoke-core
+    services: [tcp/22]
+    tunnel: hub-spoke
