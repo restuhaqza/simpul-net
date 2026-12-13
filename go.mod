@@ -1,3 +1,3 @@
-module github.com/restuhaqza/simpul
+module github.com/restuhaqza/simpul-net
 
 go 1.27.3

@@ -23,4 +23,5 @@ go.work.sum
 
 # Build output
 /simpul
+/simpul-net
 /dist/
