@@ -71,7 +71,11 @@ func assessReconcile(baseline driver.Config, diff driver.Diff, health driver.Hea
 		}
 	}
 	if len(baseline.Connections) > 0 && loaded == 0 {
-		return reconcileAssessment{Action: reconcileRepair, Reason: repairReasonNoLoadedState}
+		return reconcileAssessment{
+			Action:     reconcileRepair,
+			Reason:     repairReasonNoLoadedState,
+			Deviations: []string{"daemon has no loaded state"},
+		}
 	}
 
 	deviations := healthDeviations(baseline, health)

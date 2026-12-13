@@ -28,7 +28,8 @@ func (s *Store) PruneSnapshots(ctx context.Context, device string, keep int, max
 		result, err := s.db.ExecContext(ctx, `
 			DELETE FROM device_snapshots
 			WHERE device = ? AND id NOT IN (
-				SELECT id FROM device_snapshots WHERE device = ? ORDER BY id DESC LIMIT ?
+				SELECT id FROM device_snapshots
+				WHERE device = ? ORDER BY observed_at DESC, id DESC LIMIT ?
 			)`, device, device, keep)
 		if err != nil {
 			return removed, fmt.Errorf("prune snapshots by count: %w", err)

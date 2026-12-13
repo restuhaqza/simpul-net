@@ -47,13 +47,21 @@ func TestPruneSnapshotsKeepsNewestPerDevice(t *testing.T) {
 			t.Fatalf("RecordSnapshot other %d: %v", i, err)
 		}
 	}
+	// Inserted last but observed first: retention keeps the newest by time,
+	// not merely the highest row id.
+	if _, err := s.RecordSnapshot(ctx, Snapshot{
+		Device: device,
+		At:     time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("RecordSnapshot backdated: %v", err)
+	}
 
 	removed, err := s.PruneSnapshots(ctx, device, 2, 0)
 	if err != nil {
 		t.Fatalf("PruneSnapshots: %v", err)
 	}
-	if removed != 3 {
-		t.Fatalf("removed = %d, want 3", removed)
+	if removed != 4 {
+		t.Fatalf("removed = %d, want 4", removed)
 	}
 	if got := countSnapshots(t, s, device); got != 2 {
 		t.Fatalf("device snapshots = %d, want 2", got)

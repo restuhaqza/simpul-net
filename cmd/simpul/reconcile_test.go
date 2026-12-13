@@ -328,7 +328,9 @@ func TestReconcileWithoutApplyReportsAndWritesNothing(t *testing.T) {
 	}
 	for _, want := range []string{
 		"daemon: no connections loaded",
-		"DRIFT:",
+		"daemon drift:",
+		"daemon has no loaded state",
+		"DRIFT: 1 deviation from the last applied plan",
 		"apply: off; a daemon with no loaded state is repaired only with --apply",
 		"reason: reconcile: --apply not set, repair not attempted",
 		"(drift)",
