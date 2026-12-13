@@ -30,11 +30,16 @@ type Driver struct {
 	Bin string
 	// Runner runs commands; tests replace it to simulate the daemon.
 	Runner Runner
+	// ViciSocket is charon's control socket. Health uses it, not the
+	// swanctl binary, so it works independently of the file.
+	ViciSocket string
+	// Vici replaces the socket client in tests.
+	Vici Vici
 }
 
 // New returns a driver for the given swanctl.conf path.
 func New(path string) *Driver {
-	return &Driver{Path: path, Bin: "swanctl", Runner: OSRunner{}}
+	return &Driver{Path: path, Bin: "swanctl", Runner: OSRunner{}, ViciSocket: DefaultViciSocket}
 }
 
 // Name implements driver.Driver.
@@ -60,14 +65,45 @@ func (d *Driver) Read(ctx context.Context, _ driver.Device) (driver.Observed, er
 	return config, nil
 }
 
+// Health asks charon what SAs it has, over vici. It never reads the managed
+// file, so a daemon that lost its state shows up here even when the file is
+// intact, and a down tunnel cannot influence Plan.
+func (d *Driver) Health(ctx context.Context, _ driver.Device) (driver.Health, error) {
+	if err := ctx.Err(); err != nil {
+		return driver.Health{}, err
+	}
+	vici := d.Vici
+	if vici == nil {
+		vici = &SocketVici{Socket: d.ViciSocket}
+	}
+	ctx, cancel := context.WithTimeout(ctx, viciTimeout)
+	defer cancel()
+
+	loaded, err := vici.LoadedConnections(ctx)
+	if err != nil {
+		return driver.Health{}, fmt.Errorf("list loaded connections: %w", err)
+	}
+	sas, err := vici.ListSAs(ctx)
+	if err != nil {
+		return driver.Health{}, fmt.Errorf("list SAs: %w", err)
+	}
+	return buildHealth(loaded, sas), nil
+}
+
 // Plan compares the file on disk with want.
 func (d *Driver) Plan(ctx context.Context, device driver.Device, want driver.Desired) (driver.Diff, error) {
 	observed, err := d.Read(ctx, device)
 	if err != nil {
 		return driver.Diff{}, err
 	}
+	fingerprint, err := SecretFingerprint(want.Secrets)
+	if err != nil {
+		return driver.Diff{}, err
+	}
 	diff := driver.Compare(observed, want)
 	diff.Device = device
+	diff.SecretFingerprint = fingerprint
+	diff.PlanID = driver.FingerprintWithSecrets(want, fingerprint)
 	return diff, nil
 }
 

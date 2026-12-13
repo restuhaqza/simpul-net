@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
 	"time"
@@ -45,6 +46,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runApply(args[1:], stdout, stderr)
 	case "observe":
 		return runObserve(args[1:], stdout, stderr)
+	case "drift":
+		return runDrift(args[1:], stdout, stderr)
 	case "version":
 		return runVersion(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
@@ -64,14 +67,16 @@ usage:
   simpul validate <intent.yaml>             check an intent file and print its groups
   simpul plan <intent.yaml>                 show what apply would change
   simpul apply <intent.yaml> --reason TEXT  apply a plan and record it in the audit log
-  simpul observe                            show the configuration on the device
+  simpul observe                            show the configuration on the device and snapshot it
+  simpul drift                              compare the device with the last applied plan
   simpul version                            print the tool version
 
-device flags for plan, apply, and observe:
+device flags for plan, apply, observe, and drift:
   --config PATH        swanctl.conf to manage (default /etc/swanctl/swanctl.conf)
   --swanctl-bin PATH   swanctl executable (default swanctl)
+  --vici-socket PATH   charon vici socket used for health (default /run/charon.vici)
   --device NAME        device label used in output and audit (default localhost)
-  --db PATH            audit database (default simpul.db)
+  --db PATH            history and audit database (default simpul.db)
 
 apply flags:
   --reason TEXT        required; why this apply is happening
@@ -80,10 +85,11 @@ apply flags:
 `)
 }
 
-// deviceFlags are the flags shared by plan, apply, and observe.
+// deviceFlags are the flags shared by plan, apply, observe, and drift.
 type deviceFlags struct {
 	config string
 	bin    string
+	vici   string
 	device string
 	db     string
 }
@@ -91,8 +97,13 @@ type deviceFlags struct {
 func (f *deviceFlags) add(fs *flag.FlagSet) {
 	fs.StringVar(&f.config, "config", envOr("SIMPUL_SWANCTL_CONF", "/etc/swanctl/swanctl.conf"), "swanctl.conf to manage")
 	fs.StringVar(&f.bin, "swanctl-bin", envOr("SIMPUL_SWANCTL_BIN", "swanctl"), "swanctl executable")
+	fs.StringVar(&f.vici, "vici-socket", envOr("SIMPUL_VICI_SOCKET", strongswan.DefaultViciSocket), "charon vici socket for health")
 	fs.StringVar(&f.device, "device", "localhost", "device label")
-	fs.StringVar(&f.db, "db", envOr("SIMPUL_DB", "simpul.db"), "audit database")
+	fs.StringVar(&f.db, "db", envOr("SIMPUL_DB", "simpul.db"), "history and audit database")
+}
+
+var deviceValueFlags = map[string]bool{
+	"config": true, "swanctl-bin": true, "vici-socket": true, "device": true, "db": true,
 }
 
 func (f deviceFlags) target() driver.Device { return driver.Device{Name: f.device} }
@@ -215,7 +226,7 @@ func runPlan(args []string, stdout, stderr io.Writer) int {
 	var flags deviceFlags
 	flags.add(fs)
 
-	positional, err := parseArgs(fs, args, map[string]bool{"config": true, "swanctl-bin": true, "device": true, "db": true})
+	positional, err := parseArgs(fs, args, deviceValueFlags)
 	if err != nil {
 		return 2
 	}
@@ -246,7 +257,7 @@ func runPlan(args []string, stdout, stderr io.Writer) int {
 
 	ctx := context.Background()
 	target := newDriver(flags)
-	diff, err := target.Plan(ctx, flags.target(), config)
+	diff, err := planForDevice(ctx, target, flags, config)
 	if err != nil {
 		fmt.Fprintf(stderr, "simpul plan: %v\n", err)
 		return 1
@@ -274,7 +285,7 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 	dryRun := fs.Bool("dry-run", false, "plan only, change nothing")
 
 	positional, err := parseArgs(fs, args, map[string]bool{
-		"config": true, "swanctl-bin": true, "device": true, "db": true,
+		"config": true, "swanctl-bin": true, "vici-socket": true, "device": true, "db": true,
 		"reason": true, "actor": true,
 	})
 	if err != nil {
@@ -312,7 +323,7 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 
 	ctx := context.Background()
 	target := newDriver(flags)
-	diff, err := target.Plan(ctx, flags.target(), config)
+	diff, err := planForDevice(ctx, target, flags, config)
 	if err != nil {
 		fmt.Fprintf(stderr, "simpul apply: %v\n", err)
 		return 1
@@ -343,6 +354,17 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 		Reason:  strings.TrimSpace(*reason),
 		Result:  result,
 	})
+	var baselineErr error
+	if applyErr == nil {
+		baselineErr = recordAppliedPlan(ctx, flags.db, store.AppliedPlan{
+			Device:            flags.device,
+			ConfigPath:        flags.config,
+			PlanID:            diff.PlanID,
+			At:                time.Now(),
+			Config:            diff.Want(),
+			SecretFingerprint: diff.SecretFingerprint,
+		})
+	}
 
 	if applyErr != nil {
 		fmt.Fprintf(stderr, "simpul apply: %v\n", applyErr)
@@ -355,6 +377,10 @@ func runApply(args []string, stdout, stderr io.Writer) int {
 	}
 	if auditErr != nil {
 		fmt.Fprintf(stderr, "simpul apply: config applied but the audit entry failed: %v\n", auditErr)
+		return 1
+	}
+	if baselineErr != nil {
+		fmt.Fprintf(stderr, "simpul apply: config applied but the drift baseline could not be recorded: %v\n", baselineErr)
 		return 1
 	}
 
@@ -371,12 +397,12 @@ func runObserve(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("observe", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: simpul observe [--config PATH] [--swanctl-bin PATH] [--device NAME]")
+		fmt.Fprintln(fs.Output(), "usage: simpul observe [--config PATH] [--swanctl-bin PATH] [--vici-socket PATH] [--device NAME] [--db PATH]")
 	}
 	var flags deviceFlags
 	flags.add(fs)
 
-	positional, err := parseArgs(fs, args, map[string]bool{"config": true, "swanctl-bin": true, "device": true, "db": true})
+	positional, err := parseArgs(fs, args, deviceValueFlags)
 	if err != nil {
 		return 2
 	}
@@ -392,38 +418,160 @@ func runObserve(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "simpul observe: %v\n", err)
 		return 1
 	}
+	health, healthErr := target.Health(ctx, flags.target())
 
 	fmt.Fprintf(stdout, "device: %s (%s)\nconfig: %s\n\n", flags.device, target.Name(), flags.config)
 	if len(observed.Connections) == 0 && len(observed.Secrets) == 0 {
 		fmt.Fprintln(stdout, "no configuration: the device enforces nothing yet")
-		return 0
-	}
+	} else {
+		fmt.Fprintf(stdout, "connections: %d\n", len(observed.Connections))
+		for _, connection := range observed.Connections {
+			fmt.Fprintf(stdout, "  %s  local=%s remote=%s children=%d\n",
+				connection.Name,
+				strings.Join(connection.LocalAddrs, ","),
+				strings.Join(connection.RemoteAddrs, ","),
+				len(connection.Children))
+			for _, child := range connection.Children {
+				fmt.Fprintf(stdout, "    %s  local_ts=%s remote_ts=%s\n",
+					child.Name,
+					strings.Join(child.LocalTS, ","),
+					strings.Join(child.RemoteTS, ","))
+			}
+		}
 
-	fmt.Fprintf(stdout, "connections: %d\n", len(observed.Connections))
-	for _, connection := range observed.Connections {
-		fmt.Fprintf(stdout, "  %s  local=%s remote=%s children=%d\n",
-			connection.Name,
-			strings.Join(connection.LocalAddrs, ","),
-			strings.Join(connection.RemoteAddrs, ","),
-			len(connection.Children))
-		for _, child := range connection.Children {
-			fmt.Fprintf(stdout, "    %s  local_ts=%s remote_ts=%s\n",
-				child.Name,
-				strings.Join(child.LocalTS, ","),
-				strings.Join(child.RemoteTS, ","))
+		fmt.Fprintf(stdout, "\nsecrets: %d\n", len(observed.Secrets))
+		for _, secret := range observed.Secrets {
+			fmt.Fprintf(stdout, "  %s  id=%s ref=%s\n", secret.Name, secret.ID, maskRef(secret.Ref))
 		}
 	}
+	printHealth(stdout, health, healthErr)
 
-	fmt.Fprintf(stdout, "\nsecrets: %d\n", len(observed.Secrets))
-	for _, secret := range observed.Secrets {
-		fmt.Fprintf(stdout, "  %s  id=%s ref=%s\n", secret.Name, secret.ID, maskRef(secret.Ref))
+	snapshotErr := ""
+	if healthErr != nil {
+		snapshotErr = healthErr.Error()
 	}
+	id, err := recordSnapshot(ctx, flags.db, store.Snapshot{
+		Device:      flags.device,
+		ConfigPath:  flags.config,
+		At:          time.Now(),
+		Config:      observed,
+		Health:      health,
+		HealthError: snapshotErr,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "simpul observe: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "\nsnapshot: recorded as %d\n", id)
 	return 0
+}
+
+func runDrift(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("drift", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "usage: simpul drift [--config PATH] [--swanctl-bin PATH] [--vici-socket PATH] [--device NAME] [--db PATH]")
+	}
+	var flags deviceFlags
+	flags.add(fs)
+
+	positional, err := parseArgs(fs, args, deviceValueFlags)
+	if err != nil {
+		return 2
+	}
+	if len(positional) != 0 {
+		fs.Usage()
+		return 2
+	}
+
+	ctx := context.Background()
+	applied, found, err := lastAppliedIfExisting(ctx, flags.db, flags.device)
+	if err != nil {
+		fmt.Fprintf(stderr, "simpul drift: %v\n", err)
+		return 1
+	}
+	if !found {
+		fmt.Fprintf(stderr, "simpul drift: no applied plan recorded for device %q; run simpul apply first\n", flags.device)
+		return 1
+	}
+
+	target := newDriver(flags)
+	observed, err := target.Read(ctx, flags.target())
+	if err != nil {
+		fmt.Fprintf(stderr, "simpul drift: %v\n", err)
+		return 1
+	}
+	health, healthErr := target.Health(ctx, flags.target())
+
+	fmt.Fprintf(stdout, "device: %s (%s)\n", flags.device, target.Name())
+	fmt.Fprintf(stdout, "config: %s\n", flags.config)
+	fmt.Fprintf(stdout, "baseline: plan %s applied %s\n\n", applied.PlanID, applied.At.Format(time.RFC3339))
+
+	configDiff := driver.Compare(applied.Config, observed)
+	if configDiff.Empty() {
+		fmt.Fprintln(stdout, "config: matches the last applied plan")
+	} else {
+		fmt.Fprintln(stdout, "config drift:")
+		printChanges(stdout, configDiff.Changes)
+	}
+
+	daemonDrift := []string(nil)
+	if healthErr == nil {
+		daemonDrift = healthDeviations(applied.Config, health)
+		printHealth(stdout, health, nil)
+	} else {
+		fmt.Fprintf(stdout, "\ndaemon: unavailable: %v\n", healthErr)
+	}
+
+	if !configDiff.Empty() || len(daemonDrift) > 0 {
+		if len(daemonDrift) > 0 {
+			fmt.Fprintln(stdout, "\ndaemon drift:")
+			for _, deviation := range daemonDrift {
+				fmt.Fprintf(stdout, "  - %s\n", deviation)
+			}
+		}
+		deviations := len(configDiff.Changes) + len(daemonDrift)
+		fmt.Fprintf(stdout, "\nDRIFT: %d %s from the last applied plan\n", deviations, plural(deviations, "deviation", "deviations"))
+		return 1
+	}
+	if healthErr != nil {
+		fmt.Fprintln(stdout, "\nDRIFT: the daemon health could not be verified")
+		return 1
+	}
+	fmt.Fprintln(stdout, "\nOK: no drift from the last applied plan")
+	return 0
+}
+
+// healthDeviations reports loaded-connection differences, which are daemon
+// state loss or out-of-band loads that the managed file cannot show. An SA
+// that is merely down is not a deviation: trap policies establish on traffic,
+// so a loaded connection with no SA is the normal idle state.
+func healthDeviations(applied driver.Config, health driver.Health) []string {
+	expected := make(map[string]struct{}, len(applied.Connections))
+	for _, connection := range applied.Connections {
+		expected[connection.Name] = struct{}{}
+	}
+	observed := health.ByName()
+
+	var deviations []string
+	for _, connection := range applied.Connections {
+		entry, found := observed[connection.Name]
+		if !found || !entry.Loaded {
+			deviations = append(deviations, fmt.Sprintf("connection %s is not loaded by the daemon", connection.Name))
+		}
+	}
+	for _, entry := range health.Connections {
+		if _, found := expected[entry.Name]; !found {
+			deviations = append(deviations, fmt.Sprintf("connection %s exists on the daemon but is not in the last applied plan", entry.Name))
+		}
+	}
+	return deviations
 }
 
 func newDriver(flags deviceFlags) *strongswan.Driver {
 	target := strongswan.New(flags.config)
 	target.Bin = flags.bin
+	target.ViciSocket = flags.vici
 	return target
 }
 
@@ -437,13 +585,18 @@ func printPlan(w io.Writer, flags deviceFlags, driverName string, diff driver.Di
 	}
 
 	fmt.Fprintln(w, "\nchanges:")
-	for _, change := range diff.Changes {
+	printChanges(w, diff.Changes)
+	fmt.Fprintf(w, "\n%d %s\n", len(diff.Changes), plural(len(diff.Changes), "change", "changes"))
+}
+
+// printChanges prints structured changes one object at a time.
+func printChanges(w io.Writer, changes []driver.Change) {
+	for _, change := range changes {
 		fmt.Fprintf(w, "  %s %s\n", change.Kind, change.Object)
 		for _, field := range change.Fields {
 			fmt.Fprintf(w, "      %s: %s -> %s\n", field.Field, dash(field.Before), dash(field.After))
 		}
 	}
-	fmt.Fprintf(w, "\n%d %s\n", len(diff.Changes), plural(len(diff.Changes), "change", "changes"))
 }
 
 func recordAudit(ctx context.Context, dbPath string, record store.AuditRecord) (int64, error) {
@@ -453,6 +606,95 @@ func recordAudit(ctx context.Context, dbPath string, record store.AuditRecord) (
 	}
 	defer s.Close()
 	return s.RecordAudit(ctx, record)
+}
+
+// planForDevice plans against the device and adds a change for any secret
+// rotated since the last successful apply. The fingerprint carries hashes, not
+// values, so this stays safe to print and store.
+func planForDevice(ctx context.Context, target *strongswan.Driver, flags deviceFlags, config driver.Config) (driver.Diff, error) {
+	diff, err := target.Plan(ctx, flags.target(), config)
+	if err != nil {
+		return diff, err
+	}
+	if len(diff.SecretFingerprint) == 0 {
+		return diff, nil
+	}
+	applied, found, err := lastAppliedIfExisting(ctx, flags.db, flags.device)
+	if err != nil {
+		return diff, err
+	}
+	if !found {
+		return diff, nil
+	}
+	already := make(map[string]struct{}, len(diff.Changes))
+	for _, change := range diff.Changes {
+		already[change.Object] = struct{}{}
+	}
+	for _, change := range driver.SecretRotations(applied.SecretFingerprint, diff.SecretFingerprint) {
+		if _, exists := already[change.Object]; exists {
+			continue
+		}
+		diff.Changes = append(diff.Changes, change)
+	}
+	return diff, nil
+}
+
+func lastApplied(ctx context.Context, dbPath, device string) (store.AppliedPlan, bool, error) {
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return store.AppliedPlan{}, false, err
+	}
+	defer s.Close()
+	return s.LastAppliedPlan(ctx, device)
+}
+
+// lastAppliedIfExisting avoids creating a database just to plan. Without a
+// database there cannot be a baseline, so no rotation can be inferred.
+func lastAppliedIfExisting(ctx context.Context, dbPath, device string) (store.AppliedPlan, bool, error) {
+	if _, err := os.Stat(dbPath); errors.Is(err, fs.ErrNotExist) {
+		return store.AppliedPlan{}, false, nil
+	} else if err != nil {
+		return store.AppliedPlan{}, false, err
+	}
+	return lastApplied(ctx, dbPath, device)
+}
+
+func recordSnapshot(ctx context.Context, dbPath string, snapshot store.Snapshot) (int64, error) {
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return 0, err
+	}
+	defer s.Close()
+	return s.RecordSnapshot(ctx, snapshot)
+}
+
+func recordAppliedPlan(ctx context.Context, dbPath string, plan store.AppliedPlan) error {
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	return s.RecordAppliedPlan(ctx, plan)
+}
+
+// printHealth reports the daemon's SA state without touching the config diff.
+func printHealth(w io.Writer, health driver.Health, healthErr error) {
+	if healthErr != nil {
+		fmt.Fprintf(w, "\ndaemon: unavailable: %v\n", healthErr)
+		return
+	}
+	if len(health.Connections) == 0 {
+		fmt.Fprintln(w, "\ndaemon: no connections loaded")
+		return
+	}
+	fmt.Fprintln(w, "\ndaemon:")
+	for _, connection := range health.Connections {
+		loaded := "loaded"
+		if !connection.Loaded {
+			loaded = "not loaded"
+		}
+		fmt.Fprintf(w, "  %s  %s (%s)\n", connection.Name, connection.State, loaded)
+	}
 }
 
 // parseArgs lets flags appear before or after the positional argument, which

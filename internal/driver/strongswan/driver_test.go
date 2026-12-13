@@ -295,6 +295,7 @@ func TestApplyDryRunChangesNothing(t *testing.T) {
 }
 
 func TestPlanReportsStructuredUpdate(t *testing.T) {
+	setSecrets(t)
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "swanctl.conf")
 	d := newTestDriver(t, path, &fakeRunner{})
@@ -344,16 +345,15 @@ func TestApplyFailsBeforeTouchingDeviceWhenSecretIsMissing(t *testing.T) {
 	d := newTestDriver(t, path, runner)
 	device := driver.Device{Name: "localhost"}
 	want := desiredConfig(t)
-
-	// Only one of the two referenced variables is present.
-	t.Setenv("SIMPUL_PSK_HQ_BRANCH", "primary-secret")
-	t.Setenv("SIMPUL_PSK_HQ_BACKUP", "")
-	os.Unsetenv("SIMPUL_PSK_HQ_BACKUP")
+	setSecrets(t)
 
 	plan, err := d.Plan(ctx, device, want)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
+	// Drop a referenced value after planning, so apply is the first call that
+	// has to notice it is missing.
+	os.Unsetenv("SIMPUL_PSK_HQ_BACKUP")
 	err = d.Apply(ctx, device, plan, driver.ApplyOpts{Reason: "test"})
 	if err == nil {
 		t.Fatal("expected Apply to fail when a secret is missing")

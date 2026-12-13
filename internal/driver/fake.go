@@ -54,6 +54,28 @@ func (f *Fake) Plan(ctx context.Context, device Device, want Desired) (Diff, err
 	return diff, nil
 }
 
+// Health reports every fake connection as loaded and installed, which is the
+// steady state a test wants unless it supplies its own health report.
+func (f *Fake) Health(ctx context.Context, _ Device) (Health, error) {
+	if err := ctx.Err(); err != nil {
+		return Health{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failErr != nil {
+		return Health{}, f.failErr
+	}
+	health := Health{Connections: make([]ConnectionHealth, 0, len(f.state.Connections))}
+	for _, connection := range f.state.Connections {
+		health.Connections = append(health.Connections, ConnectionHealth{
+			Name:   connection.Name,
+			Loaded: true,
+			State:  SAInstalled,
+		})
+	}
+	return health, nil
+}
+
 // Apply stores the desired state when the diff is not empty. An empty diff or
 // a dry run changes nothing.
 func (f *Fake) Apply(ctx context.Context, _ Device, diff Diff, opts ApplyOpts) error {

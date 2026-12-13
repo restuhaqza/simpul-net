@@ -74,21 +74,31 @@ func TestIntegrationDockerTunnel(t *testing.T) {
 	// a --file argument is valid both on the host and inside the container.
 	dirA := t.TempDir()
 	dirB := t.TempDir()
-	for _, peer := range []struct{ name, ip, dir string }{
-		{peerA, addrA, dirA},
-		{peerB, addrB, dirB},
+	// The vici socket is created inside the container's /run. Mounting a host
+	// directory there lets this test dial it directly from the host.
+	runA := t.TempDir()
+	for _, peer := range []struct{ name, ip, dir, run string }{
+		{peerA, addrA, dirA, runA},
+		{peerB, addrB, dirB, ""},
 	} {
-		docker(t, "run", "-d",
+		args := []string{"run", "-d",
 			"--name", peer.name,
 			"--network", network,
 			"--ip", peer.ip,
 			"--cap-add", "NET_ADMIN",
 			"--device", "/dev/net/tun",
-			"-v", peer.dir+":"+peer.dir,
-			integrationImage)
+			"-v", peer.dir + ":" + peer.dir}
+		if peer.run != "" {
+			args = append(args, "-v", peer.run+":/run")
+		}
+		args = append(args, integrationImage)
+		docker(t, args...)
 	}
 	waitFor(t, "charon on peer A", func() error { return swanctlStats(peerA) })
 	waitFor(t, "charon on peer B", func() error { return swanctlStats(peerB) })
+	// The socket is owned by root inside the container. The test process runs
+	// as the host user, so it needs read access to connect.
+	docker(t, "exec", peerA, "chmod", "777", "/run/charon.vici")
 
 	// Addresses inside each traffic selector give the ping a source and a
 	// destination that must cross the tunnel.
@@ -110,6 +120,7 @@ func TestIntegrationDockerTunnel(t *testing.T) {
 	runner := &dockerRunner{container: peerA}
 	d := New(pathA)
 	d.Runner = runner
+	d.ViciSocket = filepath.Join(runA, "charon.vici")
 	device := driver.Device{Name: peerA}
 
 	observed, err := d.Read(ctx, device)
@@ -246,6 +257,59 @@ func TestIntegrationDockerTunnel(t *testing.T) {
 	}
 	if !strings.Contains(update.Changes[0].Fields[0].After, "10.10.1.0/24") {
 		t.Fatalf("update should show the added prefix, got %+v", update.Changes[0].Fields[0])
+	}
+
+	// Health comes from vici, separately from Read and the plan.
+	health, err := d.Health(ctx, device)
+	if err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	entry, found := health.ByName()["hq-branch"]
+	if !found || !entry.Loaded || entry.State != driver.SAInstalled {
+		t.Fatalf("want hq-branch installed, got %+v", health)
+	}
+
+	// Rotating the PSK leaves the file untouched but must change the plan id
+	// and the value fingerprint.
+	beforeRotation := again.PlanID
+	t.Setenv(secretName, secretValue+"-rotated")
+	rotated, err := d.Plan(ctx, device, configA)
+	if err != nil {
+		t.Fatalf("Plan after rotation: %v", err)
+	}
+	if !rotated.Empty() {
+		t.Fatalf("the file still matches; the driver diff stays empty here: %s", rotated.Summary())
+	}
+	if rotated.PlanID == beforeRotation {
+		t.Fatalf("a rotated secret must change the plan id, got %s both times", rotated.PlanID)
+	}
+	if rotated.SecretFingerprint["ike-hq-branch"] == again.SecretFingerprint["ike-hq-branch"] {
+		t.Fatal("a rotated secret must change its fingerprint")
+	}
+
+	// File intact, daemon unloaded by hand: Read still sees the config, while
+	// Health reports the lost connection. This is the gap drift closes.
+	// swanctl 6 has no --unload-conn, but loading a config without the
+	// connection unloads everything the daemon no longer sees.
+	empty := filepath.Join(dirA, "empty.conf")
+	if err := os.WriteFile(empty, []byte("connections {\n}\n\nsecrets {\n}\n"), 0o600); err != nil {
+		t.Fatalf("write empty config: %v", err)
+	}
+	docker(t, "exec", peerA, "swanctl", "--load-all", "--file", empty)
+	observedAfterLoss, err := d.Read(ctx, device)
+	if err != nil {
+		t.Fatalf("Read after unload: %v", err)
+	}
+	if len(observedAfterLoss.Connections) != 1 {
+		t.Fatalf("the managed file should still describe hq-branch, got %+v", observedAfterLoss)
+	}
+	health, err = d.Health(ctx, device)
+	if err != nil {
+		t.Fatalf("Health after unload: %v", err)
+	}
+	entry, found = health.ByName()["hq-branch"]
+	if found && entry.Loaded {
+		t.Fatalf("health should report hq-branch as not loaded, got %+v", health)
 	}
 }
 

@@ -72,6 +72,44 @@ type Secret struct {
 	Ref  string `json:"ref"`
 }
 
+// SAState is what the daemon reports for a connection's SAs. It is
+// deliberately not a field of Connection: health must never affect a plan.
+type SAState string
+
+const (
+	// SAInstalled means an IKE_SA is established and its CHILD_SA is installed.
+	SAInstalled SAState = "installed"
+	// SAEstablished means an IKE_SA is established but no CHILD_SA is installed.
+	SAEstablished SAState = "established"
+	// SAAbsent means the daemon has no established IKE_SA for the connection.
+	SAAbsent SAState = "absent"
+)
+
+// ConnectionHealth is the daemon's view of one connection.
+type ConnectionHealth struct {
+	Name string `json:"name"`
+	// Loaded reports whether the daemon currently has the connection
+	// configuration loaded, whether or not an SA exists.
+	Loaded bool    `json:"loaded"`
+	State  SAState `json:"state"`
+}
+
+// Health is the daemon's SA state per connection. Read observes the
+// configuration a device enforces; Health observes whether that configuration
+// is alive. The two are kept apart so a down tunnel cannot change a diff.
+type Health struct {
+	Connections []ConnectionHealth `json:"connections"`
+}
+
+// ByName indexes the report by connection name.
+func (h Health) ByName() map[string]ConnectionHealth {
+	byName := make(map[string]ConnectionHealth, len(h.Connections))
+	for _, connection := range h.Connections {
+		byName[connection.Name] = connection
+	}
+	return byName
+}
+
 // ChangeKind is what a change does to one object.
 type ChangeKind string
 
@@ -101,6 +139,11 @@ type Diff struct {
 	PlanID  string
 	Device  Device
 	Changes []Change
+
+	// SecretFingerprint maps each secret name to a hash of its resolved value.
+	// It carries no value, only enough to notice a credential rotation that
+	// leaves the rest of the configuration unchanged.
+	SecretFingerprint map[string]string
 
 	want Config
 }
@@ -138,6 +181,9 @@ type Driver interface {
 	Name() string
 	// Read returns what the device currently enforces.
 	Read(ctx context.Context, device Device) (Observed, error)
+	// Health returns the daemon's SA state per connection. It is separate from
+	// Read so a down tunnel cannot alter the configuration diff.
+	Health(ctx context.Context, device Device) (Health, error)
 	// Plan compares observed state with want and returns the changes needed.
 	Plan(ctx context.Context, device Device, want Desired) (Diff, error)
 	// Apply makes the device enforce the diff. Running it twice with the same
@@ -219,6 +265,68 @@ func Fingerprint(cfg Config) string {
 	}
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:8])
+}
+
+// FingerprintWithSecrets folds a secret-value fingerprint into the plan id. The
+// fingerprint holds only hashes, so a plan id can be logged or stored. Two
+// plans of the same config differ when a referenced credential changed without
+// the intent changing.
+func FingerprintWithSecrets(cfg Config, fingerprint map[string]string) string {
+	if len(fingerprint) == 0 {
+		return Fingerprint(cfg)
+	}
+	names := make([]string, 0, len(fingerprint))
+	for name := range fingerprint {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var material strings.Builder
+	material.WriteString(Fingerprint(cfg))
+	for _, name := range names {
+		material.WriteString("\x00")
+		material.WriteString(name)
+		material.WriteString("\x00")
+		material.WriteString(fingerprint[name])
+	}
+	sum := sha256.Sum256([]byte(material.String()))
+	return hex.EncodeToString(sum[:8])
+}
+
+// SecretRotations returns an update change for each secret whose resolved
+// value fingerprint differs from the last applied one. It only shows hash
+// prefixes, never a value.
+func SecretRotations(applied, current map[string]string) []Change {
+	if len(applied) == 0 || len(current) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(current))
+	for name := range current {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var changes []Change
+	for _, name := range names {
+		before, hadBefore := applied[name]
+		after, hasAfter := current[name]
+		if !hadBefore || !hasAfter || before == after {
+			continue
+		}
+		changes = append(changes, Change{
+			Kind:   ChangeUpdate,
+			Object: "secret " + name,
+			Fields: []FieldDiff{{Field: "value hash", Before: shortHash(before), After: shortHash(after)}},
+		})
+	}
+	return changes
+}
+
+func shortHash(hash string) string {
+	if len(hash) > 12 {
+		return hash[:12]
+	}
+	return hash
 }
 
 func canonicalConfig(cfg Config) Config {

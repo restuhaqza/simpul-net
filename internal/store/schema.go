@@ -91,6 +91,30 @@ var migrations = [][]string{
 		`ALTER TABLE audit_log ADD COLUMN summary TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE audit_log ADD COLUMN result TEXT NOT NULL DEFAULT ''`,
 	},
+	{
+		// P2 keeps two histories: every observe is a device snapshot, while
+		// drift compares against the last successfully applied plan. The
+		// applied plan holds the desired config and secret hashes, never a
+		// secret value.
+		`CREATE TABLE device_snapshots (
+			id           INTEGER PRIMARY KEY,
+			device       TEXT NOT NULL,
+			config_path  TEXT NOT NULL DEFAULT '',
+			observed_at  TEXT NOT NULL,
+			config       TEXT NOT NULL,
+			health       TEXT NOT NULL DEFAULT '{}',
+			health_error TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE INDEX idx_device_snapshots_device ON device_snapshots(device, id)`,
+		`CREATE TABLE applied_plans (
+			device             TEXT PRIMARY KEY,
+			config_path        TEXT NOT NULL DEFAULT '',
+			plan_id            TEXT NOT NULL,
+			applied_at         TEXT NOT NULL,
+			config             TEXT NOT NULL,
+			secret_fingerprint TEXT NOT NULL DEFAULT '{}'
+		)`,
+	},
 }
 
 // SchemaVersion reports the applied schema version.

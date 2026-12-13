@@ -25,8 +25,9 @@ func TestOpenMigratesSchema(t *testing.T) {
 	}
 
 	wantTables := []string{
-		"audit_log", "devices", "group_members", "groups", "policies",
-		"prefixes", "snapshots", "terminations", "tunnels",
+		"applied_plans", "audit_log", "device_snapshots", "devices",
+		"group_members", "groups", "policies", "prefixes", "snapshots",
+		"terminations", "tunnels",
 	}
 	rows, err := s.DB().QueryContext(ctx,
 		`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)

@@ -35,6 +35,7 @@ func writeSwanctlStub(t *testing.T) string {
 }
 
 func TestRunPlanShowsWhatWouldChange(t *testing.T) {
+	setIntentSecrets(t)
 	dir := t.TempDir()
 	var stdout, stderr bytes.Buffer
 
@@ -177,6 +178,7 @@ func TestRunApplyWritesConfigAndAudits(t *testing.T) {
 }
 
 func TestRunApplyDryRunWritesNothing(t *testing.T) {
+	setIntentSecrets(t)
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "swanctl.conf")
 	dbPath := filepath.Join(dir, "simpul.db")
@@ -223,7 +225,7 @@ func TestRunObserveShowsAppliedConfig(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"observe", "--config", configPath}, &stdout, &stderr)
+	code := run([]string{"observe", "--config", configPath, "--db", dbPath, "--vici-socket", filepath.Join(dir, "missing.vici")}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("observe exit = %d, stderr:\n%s", code, stderr.String())
 	}
@@ -241,10 +243,11 @@ func TestRunObserveShowsAppliedConfig(t *testing.T) {
 }
 
 func TestRunObserveWithoutConfig(t *testing.T) {
-	configPath := filepath.Join(t.TempDir(), "missing.conf")
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "missing.conf")
 	var stdout, stderr bytes.Buffer
 
-	code := run([]string{"observe", "--config", configPath}, &stdout, &stderr)
+	code := run([]string{"observe", "--config", configPath, "--db", filepath.Join(dir, "simpul.db"), "--vici-socket", filepath.Join(dir, "missing.vici")}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("observe exit = %d, stderr:\n%s", code, stderr.String())
 	}
