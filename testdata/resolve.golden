@@ -1,0 +1,3 @@
+branch-office | site:branch-jkt AND tag:office | 10.20.2.0/24 br-office
+branch-prod | site:branch-jkt AND tag:prod | 10.20.0.0/24 br-pos, 10.20.1.0/24 br-web
+hq-prod | site:hq AND tag:prod | 10.10.0.0/24 hq-db, 10.10.1.0/24 hq-web, 10.99.0.0/28 hq-dns

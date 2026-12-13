@@ -1,0 +1,101 @@
+# Simpul intent: two sites, HQ and the Jakarta branch, linked by an IPsec
+# tunnel pair (primary and backup) that carries application and office traffic.
+
+devices:
+  - name: hq-fw-01
+    site: hq
+    vendor: fortios
+    address: 203.0.113.10
+  - name: hq-fw-02
+    site: hq
+    vendor: fortios
+    address: 203.0.113.11
+  - name: branch-fw-01
+    site: branch-jkt
+    vendor: fortios
+    address: 198.51.100.20
+
+prefixes:
+  - name: hq-db
+    cidr: 10.10.0.0/24
+    site: hq
+    tags: [prod, db]
+  - name: hq-web
+    cidr: 10.10.1.0/24
+    site: hq
+    tags: [prod, web]
+  - name: hq-office
+    cidr: 10.10.2.0/24
+    site: hq
+    tags: [office]
+  - name: hq-dns
+    cidr: 10.99.0.0/28
+    site: hq
+    tags: [prod, shared]
+  - name: br-pos
+    cidr: 10.20.0.0/24
+    site: branch-jkt
+    tags: [prod, pos]
+  - name: br-web
+    cidr: 10.20.1.0/24
+    site: branch-jkt
+    tags: [prod, web]
+  - name: br-office
+    cidr: 10.20.2.0/24
+    site: branch-jkt
+    tags: [office]
+
+groups:
+  - name: hq-prod
+    owner: network-team
+    selector: site:hq AND tag:prod
+    description: Production subnets at HQ, including shared DNS.
+  - name: branch-prod
+    owner: branch-it
+    selector: site:branch-jkt AND tag:prod
+    description: Production subnets at the Jakarta branch.
+  - name: branch-office
+    owner: branch-it
+    selector: site:branch-jkt AND tag:office
+    description: Office and POS workstations at the Jakarta branch.
+
+tunnels:
+  - name: hq-branch-primary
+    psk_ref: env:SIMPUL_PSK_HQ_BRANCH
+    terminations:
+      - device: hq-fw-01
+        address: 203.0.113.10
+        role: active
+      - device: branch-fw-01
+        address: 198.51.100.20
+        role: passive
+  - name: hq-branch-backup
+    psk_ref: env:SIMPUL_PSK_HQ_BACKUP
+    terminations:
+      - device: hq-fw-02
+        address: 203.0.113.11
+        role: active
+      - device: branch-fw-01
+        address: 198.51.100.20
+        role: passive
+
+policies:
+  - name: branch-to-hq-app
+    order: 10
+    action: allow
+    source: branch-prod
+    destination: hq-prod
+    services: [tcp/443, tcp/5432]
+    tunnel: hq-branch-primary
+  - name: hq-to-branch-office
+    order: 20
+    action: allow
+    source: hq-prod
+    destination: branch-office
+    services: [udp/53, tcp/80]
+    tunnel: hq-branch-primary
+  - name: default-deny
+    order: 30
+    action: deny
+    source: any
+    destination: any
