@@ -18,6 +18,7 @@ import (
 
 	"github.com/restuhaqza/simpul-net/internal/driver"
 	"github.com/restuhaqza/simpul-net/internal/driver/strongswan"
+	"github.com/restuhaqza/simpul-net/internal/metrics"
 	"github.com/restuhaqza/simpul-net/internal/store"
 )
 
@@ -31,7 +32,10 @@ type Server struct {
 	tokens        []tokenRecord
 	webhookSecret []byte
 	plans         *planCache
+	metrics       *metrics.Registry
 	applyMu       sync.Mutex
+	lastDriftMu   sync.Mutex
+	lastDrift     map[string]time.Time
 	tlsConfig     *tls.Config
 }
 
@@ -65,6 +69,8 @@ func New(cfg Config) (*Server, error) {
 		now:           time.Now,
 		webhookSecret: secret,
 		plans:         newPlanCache(time.Now),
+		metrics:       metrics.NewRegistry(),
+		lastDrift:     make(map[string]time.Time),
 	}
 	for _, token := range cfg.Tokens {
 		digest, ok := decodeTokenHash(token.Hash)
@@ -111,6 +117,7 @@ func (s *Server) routes() []route {
 	return []route{
 		{http.MethodGet, "/healthz", http.HandlerFunc(s.handleLiveness)},
 		{http.MethodGet, "/readyz", http.HandlerFunc(s.handleReadiness)},
+		{http.MethodGet, "/metrics", s.requireRead(http.HandlerFunc(s.handleMetrics))},
 		{http.MethodGet, "/v1/intent", s.requireRead(http.HandlerFunc(s.handleIntent))},
 		{http.MethodPost, "/v1/plan", s.requireRead(http.HandlerFunc(s.handlePlan))},
 		{http.MethodGet, "/v1/drift", s.requireRead(http.HandlerFunc(s.handleDrift))},

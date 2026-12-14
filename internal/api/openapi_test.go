@@ -25,6 +25,7 @@ type openAPIOperation struct {
 var expectedOpenAPIStatuses = map[string][]string{
 	"GET /healthz":                  {"200", "405"},
 	"GET /readyz":                   {"200", "503", "405"},
+	"GET /metrics":                  {"200", "401", "405"},
 	"GET /v1/intent":                {"200", "401", "422", "500", "405"},
 	"POST /v1/plan":                 {"200", "401", "422", "500", "502", "405"},
 	"POST /v1/apply":                {"200", "400", "401", "403", "404", "409", "422", "500", "502", "405"},

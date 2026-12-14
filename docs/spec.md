@@ -285,12 +285,31 @@ Bearer tokens are stored only as `sha256:<64 hex>` digests; the plaintext token 
 
 A `read` token can never apply, even with a valid plan id and reason. The `expires_at` field is optional; an empty value means the token does not expire.
 
+### Metrics and readiness
+
+`GET /metrics` requires a read or apply bearer token and returns the Prometheus text format. The exposed series are:
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `simpul_plan_total{device}` | counter | plans produced through the API |
+| `simpul_apply_total{device}` | counter | apply rows in the audit log for this device |
+| `simpul_drift_total{device}` | counter | drift checks through the API |
+| `simpul_repair_total{device}` | counter | `repaired` reconcile rows in the audit log |
+| `simpul_apply_duration_seconds{device}` | histogram | API apply duration |
+| `simpul_loaded_connections{device}` | gauge | connections the daemon currently has loaded |
+| `simpul_last_drift_age_seconds{device}` | gauge | seconds since the last drift check |
+
+Repair and apply counters come from the audit log, so a reconcile process sharing the database is visible even though it is a different process. The histogram covers API applies only; CLI applies are not timed.
+
+`GET /readyz` checks the SQLite store with a ping, loads and validates the intent, and calls the daemon's vici health endpoint. It returns `200` only when all three pass. Otherwise it returns `503` with a `checks` object naming each result, including the error or intent problems, so a failed readiness probe says what is wrong.
+
 ### Routes
 
 | Method and path | Auth | Success | Other statuses |
 | --- | --- | --- | --- |
 | `GET /healthz` | none | `200` liveness | |
-| `GET /readyz` | none | `200` ready | `503` database or intent not ready |
+| `GET /readyz` | none | `200` ready | `503` store, intent, or vici not ready |
+| `GET /metrics` | read | `200` Prometheus text | `401` `405` |
 | `GET /v1/intent` | read | `200` parsed intent and resolved groups | `401` `422` invalid intent `500` unreadable |
 | `POST /v1/plan` | read | `200` plan id, summary, changes, short secret hashes | `401` `422` `500` unreadable intent, `502` device error |
 | `POST /v1/apply` | apply (+ client cert when mTLS is on) | `200` applied or noop | `400` bad body or missing reason, `401`, `403`, `404` unknown plan, `409` stale plan, `422`, `500`, `502` |
@@ -395,7 +414,7 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - **P0 (done):** intent model, validation, selector resolution, policy rules, initial schema, driver contract, `validate`.
 - **P1 (done):** strongSwan renderer, strongSwan driver, `plan`/`apply`/`observe`, audit log, live Docker verification.
 - **P2 (done):** device snapshots, `drift` against the last applied plan, secret fingerprints, direct-vici health.
-- **P3 (in progress):** automatic `reconcile` with a narrow repair policy and an audit trace, snapshot retention on observe and through `prune`, and the HTTP API with scoped bearer tokens, optional apply mTLS, and a GitHub PR webhook. The OpenAPI 3.1 contract and CI checks are in place. Still to come: the panel and metrics.
+- **P3 (in progress):** automatic `reconcile` with a narrow repair policy, backoff, and an audit trace; snapshot retention on observe and through `prune`; and the HTTP API with scoped bearer tokens, optional apply mTLS, a GitHub PR webhook, Prometheus metrics, and readiness checks. The OpenAPI 3.1 contract and CI checks are in place. Still to come: the panel.
 
 ## Known limitations
 
@@ -413,6 +432,7 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - One `serve` process serves one intent and one device. Tokens are static configuration; there is no token rotation endpoint or rate limiting. Applying needs the same credential environment variables as the CLI, because the driver resolves secret references at apply time.
 - Issued API plan ids live in memory for 15 minutes. A restart invalidates them, and an apply after a restart gets `404`, even for a plan that was valid before. The API plan id binds desired and observed state; the applied-plan baseline stores that API id.
 - The GitHub webhook needs `git` and a local repository checkout at `webhook.repo`; it reads `intent_in_repo` at the PR head commit but never checks out the tree. It only accepts the listed pull_request actions and cannot apply.
-- mTLS gates the apply route; read routes still rely on bearer tokens. When mTLS is disabled the apply route is token-only and says so at startup. There is no panel or metrics endpoint yet.
+- mTLS gates the apply route; read routes still rely on bearer tokens. When mTLS is disabled the apply route is token-only and says so at startup. There is no panel yet.
+- Metrics are process-local except the apply and repair counters, which are reconstructed from the audit log at scrape time. CLI plan and drift operations are not part of the API process's counters, and apply duration covers API applies only.
 - CI runs only hermetic checks and never the Docker integration test. Branch protection and the required status check are repository settings that the account owner must configure manually; see the README.
 - The Docker integration peers use strongSwan's kernel-netlink backend, so the host kernel must support ESP (`esp4` loaded or built in). The test no longer needs `/dev/net/tun`.

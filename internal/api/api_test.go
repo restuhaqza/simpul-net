@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/restuhaqza/simpul-net/internal/driver"
+	"github.com/restuhaqza/simpul-net/internal/store"
 )
 
 const testIntent = "../../testdata/intent.yaml"
@@ -313,6 +315,88 @@ func TestConfigRejectsPlaintextToken(t *testing.T) {
 	cfg = cfg.withDefaults()
 	if err := cfg.validate(); err == nil {
 		t.Fatal("a plaintext token hash must be rejected")
+	}
+}
+
+func TestMetricsEndpoint(t *testing.T) {
+	a := newTestAPI(t)
+
+	planned := a.request(t, http.MethodPost, "/v1/plan", "read-token", nil)
+	var plan planResponse
+	decode(t, planned, &plan)
+	if recorder := a.request(t, http.MethodPost, "/v1/apply", "apply-token", applyRequest{
+		PlanID: plan.PlanID,
+		Reason: "metrics seed",
+	}); recorder.Code != http.StatusOK {
+		t.Fatalf("apply = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := a.request(t, http.MethodGet, "/v1/drift", "read-token", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("drift = %d: %s", recorder.Code, recorder.Body.String())
+	}
+
+	// A repair recorded by reconcile in the same database appears even
+	// though reconcile is a different process.
+	if _, err := a.server.store.RecordAudit(context.Background(), store.AuditRecord{
+		At:     time.Now(),
+		Actor:  "reconciler",
+		Action: "reconcile",
+		Result: "repaired",
+	}); err != nil {
+		t.Fatalf("record repair audit: %v", err)
+	}
+
+	recorder := a.request(t, http.MethodGet, "/metrics", "read-token", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("metrics = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if contentType := recorder.Header().Get("Content-Type"); !strings.HasPrefix(contentType, "text/plain") {
+		t.Fatalf("metrics content type = %q", contentType)
+	}
+	body := recorder.Body.String()
+	for _, want := range []string{
+		`simpul_plan_total{device="hq-fw"} 1`,
+		`simpul_apply_total{device="hq-fw"} 1`,
+		`simpul_drift_total{device="hq-fw"} 1`,
+		`simpul_repair_total{device="hq-fw"} 1`,
+		`simpul_apply_duration_seconds_count{device="hq-fw"} 1`,
+		`simpul_loaded_connections{device="hq-fw"} 2`,
+		`simpul_last_drift_age_seconds{device="hq-fw"}`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "test-primary-secret") || strings.Contains(body, "test-backup-secret") {
+		t.Fatalf("metrics output leaked a secret value:\n%s", body)
+	}
+
+	if recorder := a.request(t, http.MethodGet, "/metrics", "", nil); recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("metrics without token = %d, want 401", recorder.Code)
+	}
+}
+
+func TestReadinessChecksVici(t *testing.T) {
+	a := newTestAPI(t)
+
+	recorder := a.request(t, http.MethodGet, "/readyz", "", nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("readiness = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	var ready readinessResponse
+	decode(t, recorder, &ready)
+	for _, name := range []string{"store", "intent", "vici"} {
+		if check, ok := ready.Checks[name]; !ok || !check.OK {
+			t.Fatalf("readiness check %s = %+v", name, check)
+		}
+	}
+
+	a.fake.FailWith(errors.New("vici socket unavailable"))
+	recorder = a.request(t, http.MethodGet, "/readyz", "", nil)
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readiness with broken vici = %d, want 503: %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "vici socket unavailable") {
+		t.Fatalf("readiness should explain the vici failure: %s", recorder.Body.String())
 	}
 }
 

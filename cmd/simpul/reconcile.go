@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/restuhaqza/simpul-net/internal/backoff"
 	"github.com/restuhaqza/simpul-net/internal/driver"
 	"github.com/restuhaqza/simpul-net/internal/driver/strongswan"
 	"github.com/restuhaqza/simpul-net/internal/store"
@@ -100,12 +101,27 @@ func reconcileSummary(diff driver.Diff, deviations []string) string {
 	return "no drift"
 }
 
+// roundState tells the loop whether a failure should be retried.
+type roundState int
+
+const (
+	roundOK roundState = iota
+	roundTransient
+	roundFatal
+)
+
+type roundOutcome struct {
+	code  int
+	state roundState
+}
+
 // reconcileOptions is everything a round needs besides the store and driver.
 type reconcileOptions struct {
 	deviceFlags
-	retention retentionFlags
-	apply     bool
-	actor     string
+	retention     retentionFlags
+	apply         bool
+	actor         string
+	backoffPolicy backoff.Policy
 }
 
 func runReconcile(args []string, stdout, stderr io.Writer) int {
@@ -116,7 +132,10 @@ func runReconcile(args []string, stdout, stderr io.Writer) int {
 
   --once                run one round and exit
   --apply               repair automatically when the daemon has no loaded state (default off)
-  --interval DURATION   wait between rounds when not --once (default 30s)
+  --interval DURATION   normal wait between successful rounds when not --once (default 30s)
+  --backoff-initial D   first retry delay after a transient device error (default 5s)
+  --backoff-max D       maximum retry delay (default 5m)
+  --backoff-jitter F    retry jitter fraction, 0 to under 1 (default 0.2)
   --config PATH         swanctl.conf to manage
   --swanctl-bin PATH    swanctl executable
   --vici-socket PATH    charon vici socket used for health
@@ -131,12 +150,16 @@ func runReconcile(args []string, stdout, stderr io.Writer) int {
 	flags.retention.add(fs)
 	apply := fs.Bool("apply", false, "repair automatically when the daemon has no loaded state")
 	once := fs.Bool("once", false, "run one round and exit")
-	interval := fs.Duration("interval", defaultReconcileInterval, "time between rounds")
+	interval := fs.Duration("interval", defaultReconcileInterval, "normal wait between successful rounds")
+	backoffInitial := fs.Duration("backoff-initial", 5*time.Second, "first retry delay after a transient device error")
+	backoffMax := fs.Duration("backoff-max", 5*time.Minute, "maximum retry delay")
+	backoffJitter := fs.Float64("backoff-jitter", 0.2, "retry jitter fraction, 0 to under 1")
 	actor := fs.String("actor", envOr("SIMPUL_ACTOR", os.Getenv("USER")), "who is reconciling")
 
 	valueFlags := map[string]bool{
 		"config": true, "swanctl-bin": true, "vici-socket": true, "device": true, "db": true,
 		"interval": true, "actor": true, "keep": true, "max-age": true,
+		"backoff-initial": true, "backoff-max": true, "backoff-jitter": true,
 	}
 	positional, err := parseArgs(fs, args, valueFlags)
 	if err != nil {
@@ -154,6 +177,11 @@ func runReconcile(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "simpul reconcile: --interval must be greater than zero")
 		return 2
 	}
+	flags.backoffPolicy = backoff.Policy{Initial: *backoffInitial, Max: *backoffMax, Jitter: *backoffJitter}
+	if err := flags.backoffPolicy.Validate(); err != nil {
+		fmt.Fprintf(stderr, "simpul reconcile: %v\n", err)
+		return 2
+	}
 	flags.apply = *apply
 	flags.actor = actorOrUnknown(*actor)
 
@@ -169,24 +197,61 @@ func runReconcile(args []string, stdout, stderr io.Writer) int {
 
 	target := newDriver(flags.deviceFlags)
 	if *once {
-		return reconcileRound(ctx, s, target, flags, stdout, stderr)
+		return reconcileRound(ctx, s, target, flags, stdout, stderr).code
 	}
 
+	tracker := backoff.NewTracker(flags.backoffPolicy)
+	return reconcileLoop(ctx, func(ctx context.Context) roundOutcome {
+		return reconcileRound(ctx, s, target, flags, stdout, stderr)
+	}, *interval, tracker, flags.device, realSleep, stdout, stderr)
+}
+
+type sleepFunc func(context.Context, time.Duration) bool
+
+func realSleep(ctx context.Context, delay time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(delay):
+		return true
+	}
+}
+
+// reconcileLoop runs rounds until interrupted. Transient device errors back
+// off per device; fatal store, config, or intent errors stop the daemon.
+func reconcileLoop(ctx context.Context, round func(context.Context) roundOutcome, interval time.Duration, tracker *backoff.Tracker, device string, sleep sleepFunc, stdout, stderr io.Writer) int {
 	for {
-		reconcileRound(ctx, s, target, flags, stdout, stderr)
-		select {
-		case <-ctx.Done():
+		outcome := round(ctx)
+		if ctx.Err() != nil {
 			fmt.Fprintln(stdout, "\nreconcile: stopped")
 			return 0
-		case <-time.After(*interval):
+		}
+		if outcome.state == roundFatal {
+			fmt.Fprintf(stderr, "simpul reconcile: fatal error for device %s; stopping\n", device)
+			return 1
+		}
+		wait := interval
+		if outcome.state == roundTransient {
+			wait = tracker.Failure(device)
+			fmt.Fprintf(stderr, "simpul reconcile: device %s has a transient error; retrying in %s\n", device, wait)
+		} else {
+			tracker.Success(device)
+		}
+		if !sleep(ctx, wait) {
+			fmt.Fprintln(stdout, "\nreconcile: stopped")
+			return 0
 		}
 	}
+}
+
+func roundResult(code int, state roundState) roundOutcome {
+	return roundOutcome{code: code, state: state}
 }
 
 // reconcileRound runs observe, drift, and, when permitted, one repair. Every
 // outcome is audited; an automatic repair writes its audit row before the
 // device is touched.
-func reconcileRound(ctx context.Context, s *store.Store, target *strongswan.Driver, flags reconcileOptions, stdout, stderr io.Writer) int {
+func reconcileRound(ctx context.Context, s *store.Store, target *strongswan.Driver, flags reconcileOptions, stdout, stderr io.Writer) roundOutcome {
 	fmt.Fprintf(stdout, "device: %s (%s)\n", flags.device, target.Name())
 	fmt.Fprintf(stdout, "config: %s\n", flags.config)
 	fmt.Fprintf(stdout, "apply: %s\n", onOff(flags.apply))
@@ -194,7 +259,7 @@ func reconcileRound(ctx context.Context, s *store.Store, target *strongswan.Driv
 	applied, found, err := s.LastAppliedPlan(ctx, flags.device)
 	if err != nil {
 		fmt.Fprintf(stderr, "simpul reconcile: %v\n", err)
-		return 1
+		return roundResult(1, roundFatal)
 	}
 	if !found {
 		fmt.Fprintln(stdout, "baseline: none")
@@ -212,16 +277,16 @@ func reconcileRound(ctx context.Context, s *store.Store, target *strongswan.Driv
 		fmt.Fprintln(stdout, "run simpul apply first to record a baseline")
 		if auditErr != nil {
 			fmt.Fprintf(stderr, "simpul reconcile: the round could not be audited: %v\n", auditErr)
-			return 1
+			return roundResult(1, roundFatal)
 		}
 		fmt.Fprintf(stdout, "audit: recorded as %d (no-baseline)\n", id)
-		return 1
+		return roundResult(1, roundOK)
 	}
 	fmt.Fprintf(stdout, "baseline: plan %s applied %s\n\n", applied.PlanID, applied.At.Format(time.RFC3339))
 
 	observed, readErr := target.Read(ctx, flags.target())
 	if readErr != nil {
-		return reconcileFailure(ctx, s, flags, applied.PlanID, "read the device", readErr, stdout, stderr)
+		return reconcileFailure(ctx, s, flags, applied.PlanID, "read the device", readErr, roundFatal, stdout, stderr)
 	}
 	health, healthErr := target.Health(ctx, flags.target())
 
@@ -237,11 +302,11 @@ func reconcileRound(ctx context.Context, s *store.Store, target *strongswan.Driv
 		Health:      health,
 		HealthError: healthError,
 	}); err != nil {
-		return reconcileFailure(ctx, s, flags, applied.PlanID, "record the observation", err, stdout, stderr)
+		return reconcileFailure(ctx, s, flags, applied.PlanID, "record the observation", err, roundFatal, stdout, stderr)
 	}
 	pruned, pruneErr := s.PruneSnapshots(ctx, flags.device, flags.retention.keep, flags.retention.maxAge)
 	if pruneErr != nil {
-		return reconcileFailure(ctx, s, flags, applied.PlanID, "apply snapshot retention", pruneErr, stdout, stderr)
+		return reconcileFailure(ctx, s, flags, applied.PlanID, "apply snapshot retention", pruneErr, roundFatal, stdout, stderr)
 	}
 	if pruned > 0 {
 		fmt.Fprintf(stdout, "snapshots: pruned %d\n", pruned)
@@ -272,11 +337,11 @@ func reconcileRound(ctx context.Context, s *store.Store, target *strongswan.Driv
 		})
 		if auditErr != nil {
 			fmt.Fprintf(stderr, "simpul reconcile: the round could not be audited: %v\n", auditErr)
-			return 1
+			return roundResult(1, roundFatal)
 		}
 		fmt.Fprintln(stdout, "\nOK: no drift from the last applied plan")
 		fmt.Fprintf(stdout, "audit: recorded as %d (clean)\n", id)
-		return 0
+		return roundResult(0, roundOK)
 	}
 
 	if assessment.Action == reconcileRepair && flags.apply {
@@ -314,16 +379,19 @@ func reconcileRound(ctx context.Context, s *store.Store, target *strongswan.Driv
 	})
 	if auditErr != nil {
 		fmt.Fprintf(stderr, "simpul reconcile: the round could not be audited: %v\n", auditErr)
-		return 1
+		return roundResult(1, roundFatal)
 	}
 	fmt.Fprintf(stdout, "audit: recorded as %d (drift)\n", id)
-	return 1
+	if healthErr != nil {
+		return roundResult(1, roundTransient)
+	}
+	return roundResult(1, roundOK)
 }
 
 // reconcileRepairNow reloads the applied config through the driver. The audit
 // row exists with result "repairing" before anything is written, so an apply
 // that fails or is interrupted still leaves a trace.
-func reconcileRepairNow(ctx context.Context, s *store.Store, target *strongswan.Driver, flags reconcileOptions, applied store.AppliedPlan, assessment reconcileAssessment, stdout, stderr io.Writer) int {
+func reconcileRepairNow(ctx context.Context, s *store.Store, target *strongswan.Driver, flags reconcileOptions, applied store.AppliedPlan, assessment reconcileAssessment, stdout, stderr io.Writer) roundOutcome {
 	repair := driver.Compare(driver.Config{}, applied.Config)
 	repair.Device = flags.target()
 
@@ -339,7 +407,7 @@ func reconcileRepairNow(ctx context.Context, s *store.Store, target *strongswan.
 	})
 	if auditErr != nil {
 		fmt.Fprintf(stderr, "simpul reconcile: refusing to repair, the audit row could not be written: %v\n", auditErr)
-		return 1
+		return roundResult(1, roundFatal)
 	}
 	fmt.Fprintf(stdout, "\nrepair: %s\n", assessment.Reason)
 	fmt.Fprintf(stdout, "reason: %s\n", assessment.Reason)
@@ -350,9 +418,13 @@ func reconcileRepairNow(ctx context.Context, s *store.Store, target *strongswan.
 		result := "failed: " + applyErr.Error()
 		fmt.Fprintf(stderr, "simpul reconcile: repair failed: %v\n", applyErr)
 		if !finalizeAudit(ctx, s, id, result, stdout, stderr) {
-			return 1
+			return roundResult(1, roundFatal)
 		}
-		return 1
+		state := roundTransient
+		if strongswan.IsConfigError(applyErr) {
+			state = roundFatal
+		}
+		return roundResult(1, state)
 	}
 	fmt.Fprintf(stdout, "repair: reloaded %s through %s\n", flags.config, flags.bin)
 
@@ -361,9 +433,9 @@ func reconcileRepairNow(ctx context.Context, s *store.Store, target *strongswan.
 		result := "failed: post-repair read: " + postErr.Error()
 		fmt.Fprintf(stderr, "simpul reconcile: %v\n", postErr)
 		if !finalizeAudit(ctx, s, id, result, stdout, stderr) {
-			return 1
+			return roundResult(1, roundFatal)
 		}
-		return 1
+		return roundResult(1, roundFatal)
 	}
 	postHealth, postHealthErr := target.Health(ctx, flags.target())
 	postDiff := driver.Compare(postObserved, applied.Config)
@@ -380,10 +452,10 @@ func reconcileRepairNow(ctx context.Context, s *store.Store, target *strongswan.
 
 	if post.Action == reconcileClean {
 		if !finalizeAudit(ctx, s, id, "repaired", stdout, stderr) {
-			return 1
+			return roundResult(1, roundFatal)
 		}
 		fmt.Fprintln(stdout, "OK: repaired and the device matches the last applied plan")
-		return 0
+		return roundResult(0, roundOK)
 	}
 
 	if len(post.Deviations) > 0 {
@@ -394,14 +466,14 @@ func reconcileRepairNow(ctx context.Context, s *store.Store, target *strongswan.
 	}
 	fmt.Fprintln(stdout, "\nDRIFT: the repair did not restore the device")
 	if !finalizeAudit(ctx, s, id, "failed: drift remains after repair", stdout, stderr) {
-		return 1
+		return roundResult(1, roundFatal)
 	}
-	return 1
+	return roundResult(1, roundTransient)
 }
 
-// reconcileFailure audits a round that could not complete. It returns the
-// process exit code, 1.
-func reconcileFailure(ctx context.Context, s *store.Store, flags reconcileOptions, planID, action string, failure error, stdout, stderr io.Writer) int {
+// reconcileFailure audits a round that could not complete. The caller chooses
+// whether the failure is transient or fatal.
+func reconcileFailure(ctx context.Context, s *store.Store, flags reconcileOptions, planID, action string, failure error, state roundState, stdout, stderr io.Writer) roundOutcome {
 	fmt.Fprintf(stderr, "simpul reconcile: could not %s: %v\n", action, failure)
 	id, auditErr := s.RecordAudit(ctx, store.AuditRecord{
 		At:      time.Now(),
@@ -415,10 +487,10 @@ func reconcileFailure(ctx context.Context, s *store.Store, flags reconcileOption
 	})
 	if auditErr != nil {
 		fmt.Fprintf(stderr, "simpul reconcile: the failure could not be audited: %v\n", auditErr)
-		return 1
+		return roundResult(1, roundFatal)
 	}
 	fmt.Fprintf(stdout, "audit: recorded as %d (failed: %s)\n", id, failure)
-	return 1
+	return roundResult(1, state)
 }
 
 func finalizeAudit(ctx context.Context, s *store.Store, id int64, result string, stdout, stderr io.Writer) bool {

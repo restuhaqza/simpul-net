@@ -2,12 +2,14 @@ package api
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/restuhaqza/simpul-net/internal/driver"
 	"github.com/restuhaqza/simpul-net/internal/intent"
+	"github.com/restuhaqza/simpul-net/internal/metrics"
 	"github.com/restuhaqza/simpul-net/internal/policy"
 	"github.com/restuhaqza/simpul-net/internal/render"
 	"github.com/restuhaqza/simpul-net/internal/resolve"
@@ -111,6 +113,7 @@ func (s *Server) handlePlan(w http.ResponseWriter, r *http.Request) {
 	}
 	token := planToken(diff)
 	s.plans.remember(token)
+	s.metrics.Inc(metrics.PlanTotal, s.cfg.Device)
 	writeJSON(w, http.StatusOK, renderPlan(s.cfg.Device, diff, token))
 }
 
@@ -167,6 +170,8 @@ type driftResponse struct {
 }
 
 func (s *Server) handleDrift(w http.ResponseWriter, r *http.Request) {
+	s.metrics.Inc(metrics.DriftTotal, s.cfg.Device)
+	s.markDrift()
 	applied, found, err := s.store.LastAppliedPlan(r.Context(), s.cfg.Device)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not read the baseline")
@@ -187,6 +192,9 @@ func (s *Server) handleDrift(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	health, healthErr := s.device.Health(r.Context(), s.target())
+	if healthErr == nil {
+		s.recordHealth(health)
+	}
 
 	// Compare baseline to current state, so before is the plan and after is
 	// what the device enforces now.
@@ -218,21 +226,102 @@ func (s *Server) handleLiveness(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+type readinessCheck struct {
+	OK       bool     `json:"ok"`
+	Error    string   `json:"error,omitempty"`
+	Problems []string `json:"problems,omitempty"`
+}
+
+type readinessResponse struct {
+	Status string                    `json:"status"`
+	Checks map[string]readinessCheck `json:"checks"`
+}
+
+// handleReadiness checks the store, the intent, and the daemon over vici. A
+// scrape of liveness is not enough: a process with a broken socket or an
+// invalid intent is not ready to serve.
 func (s *Server) handleReadiness(w http.ResponseWriter, r *http.Request) {
+	checks := make(map[string]readinessCheck)
+	ready := true
+
 	if err := s.store.DB().PingContext(r.Context()); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "database is not ready")
-		return
+		checks["store"] = readinessCheck{Error: err.Error()}
+		ready = false
+	} else {
+		checks["store"] = readinessCheck{OK: true}
 	}
+
 	_, problems, err := s.loadDesired()
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "intent is not readable")
-		return
+	switch {
+	case err != nil:
+		checks["intent"] = readinessCheck{Error: err.Error()}
+		ready = false
+	case len(problems) > 0:
+		checks["intent"] = readinessCheck{Error: "intent is not valid", Problems: problems}
+		ready = false
+	default:
+		checks["intent"] = readinessCheck{OK: true}
 	}
-	if len(problems) > 0 {
-		writeProblems(w, http.StatusServiceUnavailable, "intent is not valid", problems)
-		return
+
+	health, healthErr := s.device.Health(r.Context(), s.target())
+	if healthErr != nil {
+		checks["vici"] = readinessCheck{Error: healthErr.Error()}
+		ready = false
+	} else {
+		checks["vici"] = readinessCheck{OK: true}
+		s.recordHealth(health)
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+
+	status := "ready"
+	code := http.StatusOK
+	if !ready {
+		status = "not ready"
+		code = http.StatusServiceUnavailable
+	}
+	writeJSON(w, code, readinessResponse{Status: status, Checks: checks})
+}
+
+// handleMetrics exposes Prometheus text. Repair counts come from the audit
+// log, because reconcile may run in another process against the same database.
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if last, ok := s.lastDriftTime(); ok {
+		s.metrics.Set(metrics.LastDriftAge, s.cfg.Device, s.now().Sub(last).Seconds())
+	}
+	var applies, repairs int64
+	if err := s.store.DB().QueryRowContext(r.Context(), `
+		SELECT COUNT(*) FROM audit_log WHERE action = 'apply'`).Scan(&applies); err == nil {
+		s.metrics.SetCounter(metrics.ApplyTotal, s.cfg.Device, uint64(applies))
+	}
+	if err := s.store.DB().QueryRowContext(r.Context(), `
+		SELECT COUNT(*) FROM audit_log
+		WHERE action = 'reconcile' AND result = 'repaired'`).Scan(&repairs); err == nil {
+		s.metrics.SetCounter(metrics.RepairTotal, s.cfg.Device, uint64(repairs))
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	io.WriteString(w, s.metrics.Text()) //nolint:errcheck // the client may disconnect
+}
+
+func (s *Server) markDrift() {
+	s.lastDriftMu.Lock()
+	defer s.lastDriftMu.Unlock()
+	s.lastDrift[s.cfg.Device] = s.now()
+}
+
+func (s *Server) lastDriftTime() (time.Time, bool) {
+	s.lastDriftMu.Lock()
+	defer s.lastDriftMu.Unlock()
+	at, ok := s.lastDrift[s.cfg.Device]
+	return at, ok
+}
+
+func (s *Server) recordHealth(health driver.Health) {
+	loaded := 0
+	for _, connection := range health.Connections {
+		if connection.Loaded {
+			loaded++
+		}
+	}
+	s.metrics.Set(metrics.LoadedConnections, s.cfg.Device, float64(loaded))
 }
 
 type applyRequest struct {
@@ -304,7 +393,9 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	applyStarted := s.now()
 	applyErr := s.device.Apply(r.Context(), s.target(), diff, driver.ApplyOpts{Reason: reason})
+	s.metrics.Observe(metrics.ApplyDuration, s.cfg.Device, s.now().Sub(applyStarted).Seconds())
 	result := "applied"
 	if diff.Empty() {
 		result = "noop"

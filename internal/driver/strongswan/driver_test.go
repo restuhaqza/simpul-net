@@ -257,6 +257,9 @@ func TestApplyRestoresConfigWhenReloadFails(t *testing.T) {
 	if !strings.Contains(err.Error(), "previous config restored") {
 		t.Fatalf("error should say the previous config came back, got: %v", err)
 	}
+	if IsConfigError(err) {
+		t.Fatalf("a daemon reload failure should be transient, got %v", err)
+	}
 
 	restored, err := os.ReadFile(path)
 	if err != nil {
@@ -363,6 +366,9 @@ func TestApplyFailsBeforeTouchingDeviceWhenSecretIsMissing(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "not set") {
 		t.Fatalf("error should say the variable is not set, got: %v", err)
+	}
+	if !IsConfigError(err) {
+		t.Fatalf("missing credentials are a config error, got %v", err)
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a failed apply must not write the config, stat: %v", err)
