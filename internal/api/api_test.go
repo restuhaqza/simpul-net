@@ -574,3 +574,155 @@ tokens:
 		t.Fatalf("expires_at = %v, want %v", cfg.Tokens[0].ExpiresAt, want)
 	}
 }
+
+func TestRateLimitIsPerTokenAndReturnsRetryAfter(t *testing.T) {
+	cfg := Config{
+		Intent: testIntent,
+		Device: "hq-fw",
+		DB:     filepath.Join(t.TempDir(), "simpul.db"),
+		Tokens: []Token{
+			{Name: "reader", Scope: ScopeRead, Hash: HashToken("read-token")},
+			{Name: "writer", Scope: ScopeApply, Hash: HashToken("apply-token")},
+		},
+		RateLimit: RateLimitConfig{RequestsPerSecond: 1, Burst: 2},
+	}
+	server, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { server.Close() })
+	fake := driver.NewFake(driver.Config{})
+	server.device = fake
+	fixed := time.Now()
+	server.now = func() time.Time { return fixed }
+	a := testAPI{server: server, fake: fake, config: cfg}
+
+	for i := 0; i < 2; i++ {
+		if recorder := a.request(t, http.MethodGet, "/v1/intent", "read-token", nil); recorder.Code != http.StatusOK {
+			t.Fatalf("request %d = %d: %s", i, recorder.Code, recorder.Body.String())
+		}
+	}
+	recorder := a.request(t, http.MethodGet, "/v1/intent", "read-token", nil)
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("third request = %d, want 429: %s", recorder.Code, recorder.Body.String())
+	}
+	if retry := recorder.Header().Get("Retry-After"); retry == "" {
+		t.Fatal("429 should carry Retry-After")
+	}
+	if strings.Contains(recorder.Body.String(), "read-token") {
+		t.Fatalf("rate-limit response leaked the token: %s", recorder.Body.String())
+	}
+
+	// A different token has its own bucket.
+	if recorder := a.request(t, http.MethodGet, "/v1/intent", "apply-token", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("apply token = %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestRotateTokenRejectsOldTokenIdentically(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "serve.yaml")
+	cfg := Config{
+		Intent: testIntent,
+		Device: "hq-fw",
+		DB:     filepath.Join(t.TempDir(), "simpul.db"),
+		Tokens: []Token{{Name: "reader", Scope: ScopeRead, Hash: HashToken("old-token")}},
+	}
+	if err := WriteConfig(path, cfg); err != nil {
+		t.Fatalf("WriteConfig: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat config: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("config mode = %o, want 600", info.Mode().Perm())
+	}
+
+	old, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	oldServer, err := New(old)
+	if err != nil {
+		t.Fatalf("New old: %v", err)
+	}
+	oldAPI := testAPI{server: oldServer, fake: driver.NewFake(driver.Config{}), config: old}
+	oldServer.device = oldAPI.fake
+	if recorder := oldAPI.request(t, http.MethodGet, "/v1/intent", "old-token", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("old token before rotation = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	oldServer.Close()
+
+	expires := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
+	rotated, err := RotateToken(old, "reader", "new-token", expires)
+	if err != nil {
+		t.Fatalf("RotateToken: %v", err)
+	}
+	if err := WriteConfig(path, rotated); err != nil {
+		t.Fatalf("WriteConfig rotated: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read rotated config: %v", err)
+	}
+	if bytes.Contains(data, []byte("new-token")) {
+		t.Fatal("rotated config contains the plaintext token")
+	}
+	loaded, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig rotated: %v", err)
+	}
+	if loaded.Tokens[0].Hash != HashToken("new-token") {
+		t.Fatalf("config did not store the new digest: %+v", loaded.Tokens[0])
+	}
+	if !loaded.Tokens[0].ExpiresAt.Equal(expires) {
+		t.Fatalf("expiry = %v, want %v", loaded.Tokens[0].ExpiresAt, expires)
+	}
+
+	newServer, err := New(loaded)
+	if err != nil {
+		t.Fatalf("New rotated: %v", err)
+	}
+	t.Cleanup(func() { newServer.Close() })
+	newAPI := testAPI{server: newServer, fake: driver.NewFake(driver.Config{}), config: loaded}
+	newServer.device = newAPI.fake
+
+	oldResponse := newAPI.request(t, http.MethodGet, "/v1/intent", "old-token", nil)
+	unknownResponse := newAPI.request(t, http.MethodGet, "/v1/intent", "never-issued", nil)
+	if oldResponse.Code != http.StatusUnauthorized || unknownResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("old = %d, unknown = %d, want 401 both", oldResponse.Code, unknownResponse.Code)
+	}
+	if oldResponse.Body.String() != unknownResponse.Body.String() {
+		t.Fatalf("old and unknown 401 bodies differ:\nold: %s\nunknown: %s",
+			oldResponse.Body.String(), unknownResponse.Body.String())
+	}
+	if recorder := newAPI.request(t, http.MethodGet, "/v1/intent", "new-token", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("new token = %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestRateLimitDefaultsAndValidation(t *testing.T) {
+	base := Config{
+		Intent: "intent.yaml",
+		Tokens: []Token{{Name: "reader", Scope: ScopeRead, Hash: HashToken("read-token")}},
+	}
+	cfg := base.withDefaults()
+	if cfg.RateLimit.RequestsPerSecond != 10 || cfg.RateLimit.Burst != 20 {
+		t.Fatalf("rate limit defaults = %+v", cfg.RateLimit)
+	}
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("default rate limit should validate: %v", err)
+	}
+
+	broken := base
+	broken.RateLimit = RateLimitConfig{RequestsPerSecond: 0, Burst: 2}
+	if err := broken.withDefaults().validate(); err == nil {
+		t.Fatal("a partial rate limit must be rejected")
+	}
+
+	disabled := base
+	disabled.RateLimit = RateLimitConfig{Disabled: true}
+	if err := disabled.withDefaults().validate(); err != nil {
+		t.Fatalf("disabled rate limit should validate: %v", err)
+	}
+}

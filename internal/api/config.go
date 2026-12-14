@@ -24,16 +24,25 @@ const (
 // Config is the serve configuration. Bearer tokens are stored only as
 // "sha256:<hex>" digests, never as plaintext.
 type Config struct {
-	Listen        string        `yaml:"listen"`
-	Intent        string        `yaml:"intent"`
-	Device        string        `yaml:"device"`
-	SwanctlConfig string        `yaml:"swanctl_config"`
-	SwanctlBin    string        `yaml:"swanctl_bin"`
-	ViciSocket    string        `yaml:"vici_socket"`
-	DB            string        `yaml:"db"`
-	Tokens        []Token       `yaml:"tokens"`
-	MTLS          MTLSConfig    `yaml:"mtls"`
-	Webhook       WebhookConfig `yaml:"webhook"`
+	Listen        string          `yaml:"listen"`
+	Intent        string          `yaml:"intent"`
+	Device        string          `yaml:"device"`
+	SwanctlConfig string          `yaml:"swanctl_config"`
+	SwanctlBin    string          `yaml:"swanctl_bin"`
+	ViciSocket    string          `yaml:"vici_socket"`
+	DB            string          `yaml:"db"`
+	Tokens        []Token         `yaml:"tokens"`
+	RateLimit     RateLimitConfig `yaml:"rate_limit"`
+	MTLS          MTLSConfig      `yaml:"mtls"`
+	Webhook       WebhookConfig   `yaml:"webhook"`
+}
+
+// RateLimitConfig controls the per-token token bucket. The defaults are 10
+// requests per second with a burst of 20. Disabled turns limiting off.
+type RateLimitConfig struct {
+	RequestsPerSecond float64 `yaml:"requests_per_second"`
+	Burst             int     `yaml:"burst"`
+	Disabled          bool    `yaml:"disabled"`
 }
 
 // Token is one bearer credential. Hash is the SHA-256 digest of the token text
@@ -87,6 +96,62 @@ func HashToken(token string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+// RotateToken replaces an existing token's digest and expiry. It does not
+// generate the token or write the file; callers use WriteConfig afterwards.
+func RotateToken(cfg Config, name, token string, expiresAt time.Time) (Config, error) {
+	cfg = cfg.withDefaults()
+	if strings.TrimSpace(token) == "" {
+		return Config{}, fmt.Errorf("new token must not be empty")
+	}
+	found := false
+	for i := range cfg.Tokens {
+		if cfg.Tokens[i].Name != name {
+			continue
+		}
+		cfg.Tokens[i].Hash = HashToken(token)
+		cfg.Tokens[i].ExpiresAt = expiresAt
+		found = true
+	}
+	if !found {
+		return Config{}, fmt.Errorf("token %q does not exist", name)
+	}
+	if err := cfg.validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// WriteConfig writes the serve configuration atomically with mode 0600. Only
+// token digests are ever written.
+func WriteConfig(path string, cfg Config) error {
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("encode config: %w", err)
+	}
+	directory := filepath.Dir(path)
+	temp, err := os.CreateTemp(directory, ".simpul-serve-*.yaml")
+	if err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	tempPath := temp.Name()
+	defer os.Remove(tempPath)
+	if err := temp.Chmod(0o600); err != nil {
+		temp.Close()
+		return fmt.Errorf("chmod config: %w", err)
+	}
+	if _, err := temp.Write(data); err != nil {
+		temp.Close()
+		return fmt.Errorf("write config: %w", err)
+	}
+	if err := temp.Close(); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	if err := os.Rename(tempPath, path); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	return nil
+}
+
 func (c Config) withDefaults() Config {
 	if c.Listen == "" {
 		c.Listen = ":8080"
@@ -105,6 +170,10 @@ func (c Config) withDefaults() Config {
 	}
 	if c.DB == "" {
 		c.DB = "simpul.db"
+	}
+	if !c.RateLimit.Disabled && c.RateLimit.RequestsPerSecond == 0 && c.RateLimit.Burst == 0 {
+		c.RateLimit.RequestsPerSecond = 10
+		c.RateLimit.Burst = 20
 	}
 	return c
 }
@@ -137,6 +206,15 @@ func (c Config) validate() error {
 	if c.MTLS.Enabled {
 		if c.MTLS.CertFile == "" || c.MTLS.KeyFile == "" || c.MTLS.ClientCAFile == "" {
 			return fmt.Errorf("mtls needs cert_file, key_file, and client_ca_file")
+		}
+	}
+
+	if !c.RateLimit.Disabled {
+		if c.RateLimit.RequestsPerSecond <= 0 {
+			return fmt.Errorf("rate_limit.requests_per_second must be greater than zero")
+		}
+		if c.RateLimit.Burst <= 0 {
+			return fmt.Errorf("rate_limit.burst must be greater than zero")
 		}
 	}
 

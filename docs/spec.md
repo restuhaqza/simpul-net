@@ -123,13 +123,17 @@ simpul apply <intent.yaml> --reason TEXT  apply, audit, and record the drift bas
 simpul observe                            read the device, print health, record a snapshot
 simpul drift                              compare the device with the last applied plan
 simpul reconcile [--once] [--apply]       loop observe and drift; repair only a daemon with no loaded state
-simpul prune                              delete old snapshots for one device
+simpul prune                              delete old snapshots and audit rows
+simpul serve                              serve the HTTP API
+simpul token-rotate --name NAME            rotate a serve token; print it once
 simpul version
 ```
 
 Device flags are `--config` (default `/etc/swanctl/swanctl.conf`), `--swanctl-bin` (default `swanctl`), `--vici-socket` (default `/run/charon.vici`, also `SIMPUL_VICI_SOCKET`), `--device` (label, default `localhost`), and `--db` (history and audit database, default `simpul.db`). `apply` also takes `--actor` (default `$SIMPUL_ACTOR`, then `$USER`) and `--dry-run`. `reconcile` also takes `--actor`.
 
 Snapshot retention flags are shared by `observe`, `reconcile`, and `prune`: `--keep` (default 100 snapshots per device, 0 keeps all) and `--max-age` (default 720h, 0 disables the age limit). A negative value is rejected with exit 2. `observe` applies the policy after every snapshot and prints the number pruned; `prune` applies it on demand without reading the device and prints the same count.
+
+`prune` also takes `--audit-max-age` (default 180 days, 0 disables). It removes old `audit_log` rows except any row whose `plan_id` is still the `applied_plans` baseline. `token-rotate` takes `--config`, `--name`, and `--expires` (default 720h, 0 means no expiry).
 
 `observe` prints the parsed configuration, the daemon health, the id of the snapshot it recorded, and the retention result. A health failure is printed as `daemon: unavailable: ...` and still recorded in the snapshot; only a failed read, snapshot write, or prune exits non-zero.
 
@@ -256,6 +260,10 @@ tokens:
     hash: sha256:91...
     expires_at: 2027-01-01T00:00:00Z
 
+rate_limit:
+  requests_per_second: 10
+  burst: 20
+
 mtls:
   enabled: true
   cert_file: /etc/simpul/server.crt
@@ -280,7 +288,7 @@ Bearer tokens are stored only as `sha256:<64 hex>` digests; the plaintext token 
 
 | Scope | May call |
 | --- | --- |
-| `read` | intent, plan, drift, group members |
+| `read` | intent, plan, drift, group members, metrics |
 | `apply` | everything `read` may call, plus apply |
 
 A `read` token can never apply, even with a valid plan id and reason. The `expires_at` field is optional; an empty value means the token does not expire.
@@ -303,18 +311,24 @@ Repair and apply counters come from the audit log, so a reconcile process sharin
 
 `GET /readyz` checks the SQLite store with a ping, loads and validates the intent, and calls the daemon's vici health endpoint. It returns `200` only when all three pass. Otherwise it returns `503` with a `checks` object naming each result, including the error or intent problems, so a failed readiness probe says what is wrong.
 
+### Token rotation and rate limits
+
+`simpul token-rotate --name dashboard --expires 720h --config simpul-serve.yaml` generates a new random token, replaces that token's digest and expiry in the serve config atomically, and prints the plaintext token once to stdout. The token is never written to the config or logged; only the existing digest name and scope are kept. Restart `serve` to load the new digest.
+
+Rate limiting is a per-token bucket: `rate_limit.requests_per_second` defaults to 10 and `rate_limit.burst` to 20. Over-limit requests return `429` with `Retry-After`; a different token has its own bucket. Set `rate_limit.disabled: true` to turn limiting off. The bucket lives in memory and resets when `serve` restarts.
+
 ### Routes
 
 | Method and path | Auth | Success | Other statuses |
 | --- | --- | --- | --- |
 | `GET /healthz` | none | `200` liveness | |
 | `GET /readyz` | none | `200` ready | `503` store, intent, or vici not ready |
-| `GET /metrics` | read | `200` Prometheus text | `401` `405` |
-| `GET /v1/intent` | read | `200` parsed intent and resolved groups | `401` `422` invalid intent `500` unreadable |
-| `POST /v1/plan` | read | `200` plan id, summary, changes, short secret hashes | `401` `422` `500` unreadable intent, `502` device error |
-| `POST /v1/apply` | apply (+ client cert when mTLS is on) | `200` applied or noop | `400` bad body or missing reason, `401`, `403`, `404` unknown plan, `409` stale plan, `422`, `500`, `502` |
-| `GET /v1/drift` | read | `200` drift report, including `baseline:false` when there is none | `401` `500` `502` |
-| `GET /v1/groups/{name}/members` | read | `200` group and its prefixes | `401` `404` unknown group, `422` `500` |
+| `GET /metrics` | read | `200` Prometheus text | `401` `429` `405` |
+| `GET /v1/intent` | read | `200` parsed intent and resolved groups | `401` `429` `422` invalid intent `500` unreadable |
+| `POST /v1/plan` | read | `200` plan id, summary, changes, short secret hashes | `401` `429` `422` `500` unreadable intent, `502` device error |
+| `POST /v1/apply` | apply (+ client cert when mTLS is on) | `200` applied or noop | `400` bad body or missing reason, `401`, `403`, `429`, `404` unknown plan, `409` stale plan, `422`, `500`, `502` |
+| `GET /v1/drift` | read | `200` drift report, including `baseline:false` when there is none | `401` `429` `500` `502` |
+| `GET /v1/groups/{name}/members` | read | `200` group and its prefixes | `401` `429` `404` unknown group, `422` `500` |
 | `POST /v1/webhooks/github` | HMAC signature | `200` planned, `202` ignored event/action | `400` `401` bad signature, `413` body too large, `422` `500` `502` `503` webhook not configured |
 
 Wrong methods get `405`. Authentication is checked before plan or body validation, so an unauthorized request never learns whether a plan is stale.
@@ -397,6 +411,8 @@ No API response contains a secret value. Intent responses carry `psk_ref` refere
 
 Every apply writes a row to `audit_log`: who (`actor`), when (`at`), the `plan_id`, the diff `summary`, the operator's `reason`, and the `result` (`applied`, `noop`, or `failed: ...`). A no-op apply is still audited. An apply through the HTTP API uses the token **name** as `actor`, so the audit row names the credential rather than a person.
 
+Audit retention is a deliberate 180-day window, adjustable with `--audit-max-age`. It only deletes rows older than the window and never deletes a row whose plan id is still the applied-plan baseline.
+
 Every reconcile round also writes one row with action `reconcile`, the round's `plan_id` (the applied baseline's plan id, empty when there is no baseline), a `summary` of the drift or repair diff, a generated `reason`, and a `result`: `clean`, `drift`, `no-baseline`, `failed: ...`, or the repair pair. An automatic repair first writes the row with result `repairing` and the reason `reconcile: daemon has no loaded state`, because the reason must exist before the device is written; after the apply it finalizes the same row to `repaired` or `failed: ...`. If the initial row cannot be written, the repair is refused. This leaves a trace even when the process dies during the apply.
 
 The `plan_id` now hashes the canonical desired config together with the secret-value fingerprint, so rotating a credential produces a new plan id even when the rendered file is unchanged. The audit row and the applied-plan baseline contain only that hash-derived id and per-secret hashes; no secret value is written to the database or printed.
@@ -407,14 +423,14 @@ SQLite through `modernc.org/sqlite`, so the build stays free of CGO. Tables: `de
 
 `device_snapshots` appends one row per `observe`: device label, config path, time, the parsed config as JSON, the health report as JSON, and any health error. `applied_plans` keeps one row per device, replaced by the next successful apply: plan id, time, config path, the desired config as JSON, and the secret-value fingerprint as JSON. Both configs contain secret references, never values, and the fingerprint holds only SHA-256 hashes.
 
-Snapshot retention runs on every `observe` and on demand through `simpul prune`. Per device it keeps the newest `--keep` rows (default 100) and deletes rows older than `--max-age` (default 720h); zero disables that limit, and both zero deletes nothing. Retention touches `device_snapshots` only. `applied_plans` is the drift baseline, not history, and survives every prune; the tests assert that explicitly.
+Snapshot retention runs on every `observe` and on demand through `simpul prune`. Per device it keeps the newest `--keep` rows (default 100) and deletes rows older than `--max-age` (default 720h); zero disables that limit, and both zero deletes nothing. Audit retention runs through `prune --audit-max-age` (default 180 days). It never deletes a row whose plan id is still the applied-plan baseline. `applied_plans` is the drift baseline, not history, and survives every prune; the tests assert that explicitly.
 
 ## Phases
 
 - **P0 (done):** intent model, validation, selector resolution, policy rules, initial schema, driver contract, `validate`.
 - **P1 (done):** strongSwan renderer, strongSwan driver, `plan`/`apply`/`observe`, audit log, live Docker verification.
 - **P2 (done):** device snapshots, `drift` against the last applied plan, secret fingerprints, direct-vici health.
-- **P3 (in progress):** automatic `reconcile` with a narrow repair policy, backoff, and an audit trace; snapshot retention on observe and through `prune`; and the HTTP API with scoped bearer tokens, optional apply mTLS, a GitHub PR webhook, Prometheus metrics, and readiness checks. The OpenAPI 3.1 contract and CI checks are in place. Still to come: the panel.
+- **P3 (in progress):** automatic `reconcile` with a narrow repair policy, backoff, and an audit trace; snapshot and audit retention through `prune`; and the HTTP API with scoped bearer tokens, token rotation, per-token rate limits, optional apply mTLS, a GitHub PR webhook, Prometheus metrics, and readiness checks. The OpenAPI 3.1 contract and CI checks are in place. Still to come: the panel.
 
 ## Known limitations
 
@@ -427,9 +443,9 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - Reconcile has no leader election. Running two reconcile processes against one database and device is not coordinated; both could repair and audit, though the apply itself is idempotent.
 - Secret rotation is detected only when the referenced environment variable holds a different value at plan time. Drift does not compare secret values (it cannot see the daemon's credentials), so a rotated value is visible through `plan`/`apply`, not `drift`.
 - A secret whose value changes in the environment, with an unchanged intent, produces a plan diff only while a baseline exists from a prior apply. The value itself is never stored; only its SHA-256 hash is kept for comparison.
-- Retention is per device and only applies to `device_snapshots`. Other history, including the audit log and `applied_plans`, is never pruned.
+- Snapshot retention is per device. Audit retention is global to the database and defaults to 180 days, except rows whose plan id is still the applied-plan baseline. `applied_plans` itself is never pruned.
 - `Health` needs read access to charon's vici socket (`--vici-socket`, default `/run/charon.vici`). A container or non-root user without access reports `daemon: unavailable`; drift and reconcile then exit non-zero, and reconcile never repairs without health.
-- One `serve` process serves one intent and one device. Tokens are static configuration; there is no token rotation endpoint or rate limiting. Applying needs the same credential environment variables as the CLI, because the driver resolves secret references at apply time.
+- One `serve` process serves one intent and one device. Token rotation is a CLI operation followed by a serve restart; there is no HTTP rotation endpoint. Rate limit buckets are in-memory and reset on restart. Applying needs the same credential environment variables as the CLI, because the driver resolves secret references at apply time.
 - Issued API plan ids live in memory for 15 minutes. A restart invalidates them, and an apply after a restart gets `404`, even for a plan that was valid before. The API plan id binds desired and observed state; the applied-plan baseline stores that API id.
 - The GitHub webhook needs `git` and a local repository checkout at `webhook.repo`; it reads `intent_in_repo` at the PR head commit but never checks out the tree. It only accepts the listed pull_request actions and cannot apply.
 - mTLS gates the apply route; read routes still rely on bearer tokens. When mTLS is disabled the apply route is token-only and says so at startup. There is no panel yet.

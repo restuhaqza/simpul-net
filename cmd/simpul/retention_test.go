@@ -132,6 +132,7 @@ func TestPruneAndObserveRejectNegativeRetention(t *testing.T) {
 	for _, args := range [][]string{
 		{"prune", "--db", dbPath, "--keep", "-1"},
 		{"prune", "--db", dbPath, "--max-age", "-1h"},
+		{"prune", "--db", dbPath, "--audit-max-age", "-1h"},
 		{"observe", "--db", dbPath, "--config", configPath, "--keep", "-1"},
 	} {
 		result := runCommand(t, args...)
@@ -154,5 +155,65 @@ func TestPruneWithRetentionDisabled(t *testing.T) {
 	}
 	if !strings.Contains(result.stdout, "pruned: 0 old snapshots (retention disabled)") {
 		t.Fatalf("disabled prune output:\n%s", result.stdout)
+	}
+}
+
+func TestPruneAuditKeepsTheAppliedPlanBaseline(t *testing.T) {
+	setIntentSecrets(t)
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "swanctl.conf")
+	dbPath := filepath.Join(dir, "simpul.db")
+	bin := writeSwanctlStub(t)
+
+	if result := applyTestIntent(t, configPath, dbPath, bin); result.code != 0 {
+		t.Fatalf("apply exit = %d, stderr:\n%s", result.code, result.stderr)
+	}
+	baseline, found, err := lastApplied(context.Background(), dbPath, "localhost")
+	if err != nil || !found {
+		t.Fatalf("baseline: found=%v err=%v", found, err)
+	}
+
+	ctx := context.Background()
+	s, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	for _, row := range []store.AuditRecord{
+		{At: old, Action: "apply", PlanID: baseline.PlanID, Reason: "old baseline"},
+		{At: old, Action: "apply", PlanID: "other-plan", Reason: "old other"},
+	} {
+		if _, err := s.RecordAudit(ctx, row); err != nil {
+			t.Fatalf("record audit: %v", err)
+		}
+	}
+	s.Close()
+
+	result := runCommand(t, "prune", "--db", dbPath, "--device", "localhost",
+		"--keep", "0", "--max-age", "0", "--audit-max-age", "24h")
+	if result.code != 0 {
+		t.Fatalf("prune exit = %d, stderr:\n%s", result.code, result.stderr)
+	}
+	if !strings.Contains(result.stdout, "audit: pruned 1 old rows") {
+		t.Fatalf("prune should show the audit count:\n%s", result.stdout)
+	}
+
+	s, err = store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer s.Close()
+	var oldBaselineRows, otherRows int
+	if err := s.DB().QueryRow(`SELECT COUNT(*) FROM audit_log WHERE plan_id = ? AND reason = 'old baseline'`, baseline.PlanID).Scan(&oldBaselineRows); err != nil {
+		t.Fatalf("count baseline audit: %v", err)
+	}
+	if err := s.DB().QueryRow(`SELECT COUNT(*) FROM audit_log WHERE plan_id = 'other-plan'`).Scan(&otherRows); err != nil {
+		t.Fatalf("count other audit: %v", err)
+	}
+	if oldBaselineRows != 1 || otherRows != 0 {
+		t.Fatalf("old baseline rows = %d, other rows = %d", oldBaselineRows, otherRows)
+	}
+	if _, found, err := s.LastAppliedPlan(ctx, "localhost"); err != nil || !found {
+		t.Fatalf("baseline after audit prune: found=%v err=%v", found, err)
 	}
 }

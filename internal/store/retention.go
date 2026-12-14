@@ -59,3 +59,28 @@ func (s *Store) PruneSnapshots(ctx context.Context, device string, keep int, max
 	}
 	return removed, nil
 }
+
+// PruneAudit deletes audit rows older than maxAge, but never a row whose
+// plan_id is still the applied-plan baseline. The baseline is not history and
+// must remain traceable. A zero maxAge disables audit pruning.
+func (s *Store) PruneAudit(ctx context.Context, maxAge time.Duration) (int64, error) {
+	if maxAge < 0 {
+		return 0, fmt.Errorf("audit retention: max age must not be negative, got %s", maxAge)
+	}
+	if maxAge == 0 {
+		return 0, nil
+	}
+	cutoff := time.Now().Add(-maxAge).UTC().Format(time.RFC3339)
+	result, err := s.db.ExecContext(ctx, `
+		DELETE FROM audit_log
+		WHERE julianday(at) < julianday(?)
+		  AND (plan_id = '' OR plan_id NOT IN (SELECT plan_id FROM applied_plans))`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("prune audit log: %w", err)
+	}
+	removed, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("prune audit log: %w", err)
+	}
+	return removed, nil
+}

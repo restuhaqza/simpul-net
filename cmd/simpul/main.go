@@ -54,6 +54,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runPrune(args[1:], stdout, stderr)
 	case "serve":
 		return runServe(args[1:], stdout, stderr)
+	case "token-rotate":
+		return runTokenRotate(args[1:], stdout, stderr)
 	case "version":
 		return runVersion(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
@@ -78,6 +80,7 @@ usage:
   simpul reconcile [--once] [--apply]       loop observe and drift; repair a daemon with no loaded state
   simpul prune                              delete old snapshots for one device
   simpul serve                              serve the HTTP API
+  simpul token-rotate --name NAME           rotate a serve token; print it once to stdout
   simpul version                            print the tool version
 
 device flags for plan, apply, observe, drift, reconcile, and prune:
@@ -133,6 +136,8 @@ var deviceValueFlags = map[string]bool{
 const (
 	defaultSnapshotKeep   = 100
 	defaultSnapshotMaxAge = 720 * time.Hour
+	// defaultAuditMaxAge is the chosen audit retention window: 180 days.
+	defaultAuditMaxAge = 180 * 24 * time.Hour
 )
 
 // retentionFlags are the snapshot retention policy shared by observe,
@@ -550,16 +555,17 @@ func runPrune(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: simpul prune [--device NAME] [--db PATH] [--keep N] [--max-age DURATION]")
+		fmt.Fprintln(fs.Output(), "usage: simpul prune [--device NAME] [--db PATH] [--keep N] [--max-age DURATION] [--audit-max-age DURATION]")
 	}
 	var flags deviceFlags
 	flags.add(fs)
 	var retention retentionFlags
 	retention.add(fs)
+	auditMaxAge := fs.Duration("audit-max-age", defaultAuditMaxAge, "delete audit rows older than this (default 180d, 0 disables)")
 
 	valueFlags := map[string]bool{
 		"config": true, "swanctl-bin": true, "vici-socket": true, "device": true, "db": true,
-		"keep": true, "max-age": true,
+		"keep": true, "max-age": true, "audit-max-age": true,
 	}
 	positional, err := parseArgs(fs, args, valueFlags)
 	if err != nil {
@@ -573,20 +579,42 @@ func runPrune(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "simpul prune: %v\n", err)
 		return 2
 	}
-
-	fmt.Fprintf(stdout, "device: %s\npolicy: %s\n", flags.device, retention.describe())
-	if retention.keep == 0 && retention.maxAge == 0 {
-		fmt.Fprintln(stdout, "pruned: 0 old snapshots (retention disabled)")
-		return 0
+	if *auditMaxAge < 0 {
+		fmt.Fprintf(stderr, "simpul prune: --audit-max-age must not be negative, got %s\n", *auditMaxAge)
+		return 2
 	}
 
+	fmt.Fprintf(stdout, "device: %s\npolicy: %s\n", flags.device, retention.describe())
+	fmt.Fprintf(stdout, "audit policy: max age %s\n", describeAge(*auditMaxAge))
+
 	ctx := context.Background()
-	removed, err := pruneSnapshots(ctx, flags.db, flags.device, retention)
+	if retention.keep == 0 && retention.maxAge == 0 {
+		fmt.Fprintln(stdout, "pruned: 0 old snapshots (retention disabled)")
+	} else {
+		removed, err := pruneSnapshots(ctx, flags.db, flags.device, retention)
+		if err != nil {
+			fmt.Fprintf(stderr, "simpul prune: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "pruned: %d old snapshots\n", removed)
+	}
+
+	if *auditMaxAge == 0 {
+		fmt.Fprintln(stdout, "audit: retention disabled")
+		return 0
+	}
+	s, err := store.Open(ctx, flags.db)
 	if err != nil {
 		fmt.Fprintf(stderr, "simpul prune: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "pruned: %d old snapshots\n", removed)
+	defer s.Close()
+	removedAudit, err := s.PruneAudit(ctx, *auditMaxAge)
+	if err != nil {
+		fmt.Fprintf(stderr, "simpul prune: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "audit: pruned %d old rows\n", removedAudit)
 	return 0
 }
 
@@ -774,6 +802,15 @@ func recordSnapshot(ctx context.Context, dbPath string, snapshot store.Snapshot)
 // pruneSnapshots enforces the retention policy for one device. It opens the
 // database the same way observe and reconcile do, so the policy is identical
 // whichever command triggers it.
+// describeAge renders whole days when possible, so the audit default reads as
+// 180d rather than 4320h0m0s.
+func describeAge(age time.Duration) string {
+	if age > 0 && age%(24*time.Hour) == 0 {
+		return fmt.Sprintf("%dd", int(age/(24*time.Hour)))
+	}
+	return age.String()
+}
+
 func pruneSnapshots(ctx context.Context, dbPath, device string, retention retentionFlags) (int64, error) {
 	if retention.keep == 0 && retention.maxAge == 0 {
 		return 0, nil

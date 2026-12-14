@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -50,6 +52,14 @@ func (s *Server) requireScope(need string, next http.Handler) http.Handler {
 		if need == ScopeApply && id.Scope != ScopeApply {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
+		}
+		if s.limiter != nil {
+			allowed, retry := s.limiter.allow(id.Name, s.now())
+			if !allowed {
+				w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
+				writeError(w, http.StatusTooManyRequests, "rate limited")
+				return
+			}
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), identityKey{}, id)))
 	})
