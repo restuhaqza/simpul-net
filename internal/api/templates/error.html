@@ -1,0 +1,10 @@
+{{define "panel_error"}}{{template "head" .}}
+<section class="page-head">
+  <div>
+    <p class="eyebrow">Error</p>
+    <h1>{{.Meta.Title}}</h1>
+  </div>
+</section>
+<div class="alert danger" role="alert"><strong>Request rejected:</strong> {{.Meta.Error}}</div>
+<p><a href="/">Return to overview</a></p>
+{{template "foot" .}}{{end}}

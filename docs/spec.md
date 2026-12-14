@@ -1,6 +1,6 @@
 # Simpul specification (summary)
 
-Simpul manages IPsec VPN policy as code. An operator describes the desired state in one YAML intent, `simpul validate` checks it, `simpul plan` shows the difference against a device, and `simpul apply` makes the device match. The tool runs as a single binary with no server and no required environment variables.
+Simpul manages IPsec VPN policy as code. An operator describes the desired state in one YAML intent, `simpul validate` checks it, `simpul plan` shows the difference against a device, and `simpul apply` makes the device match. The tool is a single binary; `simpul serve` adds an optional HTTP API and browser control panel.
 
 ## Intent model
 
@@ -407,6 +407,31 @@ curl -sS -X POST http://127.0.0.1:8080/v1/webhooks/github \
 
 No API response contains a secret value. Intent responses carry `psk_ref` references such as `env:SIMPUL_PSK_HQ_BRANCH`; plan responses carry only short 12-character value hashes under `secret_hashes`, matching plan output. Error bodies are generic for device and credential failures.
 
+### Control panel
+
+`simpul serve` also serves a server-rendered browser panel for the same intent, device, database, and driver as the API. It uses Go `html/template` with embedded CSS and htmx assets. There is no client framework, package manager, or build step. The Overview and Tunnels refresh controls use htmx, but every page has a complete server-rendered fallback and works without JavaScript.
+
+| Page | Route | Shows |
+| --- | --- | --- |
+| Login | `GET /login`, `POST /login` | one-time API token form |
+| Overview | `GET /` | readiness, loaded/managed tunnels, drift or no baseline, pending plan |
+| Tunnels | `GET /tunnels` | separate config-state and daemon-state columns, with `all`, `idle`, and `not-loaded` views |
+| Groups | `GET /groups` | resolved groups, selectors, owners, and members |
+| Plan | `GET /plan` | per-device diff, secret hash prefixes, prerequisites, reason, apply control |
+| Audit | `GET /audit` | the newest 100 audit rows, including reconcile results |
+| Logout | `POST /logout` | clears the browser session |
+| Apply | `POST /apply` | applies a planned change with the operator's reason |
+
+The login form accepts a configured read or apply token. A read session can view every page but cannot apply. An apply session sees the reason field and apply button on Plan. The page script disables the button until a reason is entered; without JavaScript the button is usable, and the server still rejects an empty reason. When mTLS is enabled, the panel apply also requires a verified client certificate, matching `POST /v1/apply`.
+
+The browser session is a signed cookie named `simpul_panel_session`: HMAC-SHA256 with a key generated at `serve` startup, `HttpOnly`, `SameSite=Strict`, `Secure` on TLS, and an eight-hour lifetime. The signing key is in memory, so a serve restart signs everyone out. The login form carries a short-lived signed login CSRF cookie. Every session page embeds a per-session CSRF token; logout and apply reject a missing or wrong token with `403`. Unauthenticated page requests redirect to `/login` with `303`.
+
+The panel never renders a secret value or a full secret hash. Plan responses use the same 12-character hash prefixes as the JSON API and CLI; audit rows shorten plan ids. Error pages are generic for device and credential failures. Panel responses use `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
+
+If vici is unavailable, page handlers still render with `200` and an explicit error: readiness says which check failed, Tunnels marks daemon state unavailable, and Plan says it could not plan against the device. A panel page does not become a `500` merely because the device is down.
+
+Accessibility is part of the template, not an add-on: every form control has a label, tables have captions and `th` scopes, the tunnel views use `role="tablist"`, `role="tab"`, and `role="tabpanel"`, status uses words and icons as well as color, and the embedded stylesheet gives links, buttons, inputs, textareas, and scrollable table regions a visible focus ring. The OpenAPI contract documents every panel route under the `panel` tag.
+
 ## Audit
 
 Every apply writes a row to `audit_log`: who (`actor`), when (`at`), the `plan_id`, the diff `summary`, the operator's `reason`, and the `result` (`applied`, `noop`, or `failed: ...`). A no-op apply is still audited. An apply through the HTTP API uses the token **name** as `actor`, so the audit row names the credential rather than a person.
@@ -430,7 +455,7 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - **P0 (done):** intent model, validation, selector resolution, policy rules, initial schema, driver contract, `validate`.
 - **P1 (done):** strongSwan renderer, strongSwan driver, `plan`/`apply`/`observe`, audit log, live Docker verification.
 - **P2 (done):** device snapshots, `drift` against the last applied plan, secret fingerprints, direct-vici health.
-- **P3 (in progress):** automatic `reconcile` with a narrow repair policy, backoff, and an audit trace; snapshot and audit retention through `prune`; and the HTTP API with scoped bearer tokens, token rotation, per-token rate limits, optional apply mTLS, a GitHub PR webhook, Prometheus metrics, and readiness checks. The OpenAPI 3.1 contract and CI checks are in place. Still to come: the panel.
+- **P3 (done):** automatic `reconcile` with a narrow repair policy, backoff, and an audit trace; snapshot and audit retention through `prune`; the HTTP API with scoped bearer tokens, token rotation, per-token rate limits, optional apply mTLS, a GitHub PR webhook, Prometheus metrics, and readiness checks; and the server-rendered control panel MVP. The OpenAPI 3.1 contract and CI checks are in place.
 
 ## Known limitations
 
@@ -448,7 +473,7 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - One `serve` process serves one intent and one device. Token rotation is a CLI operation followed by a serve restart; there is no HTTP rotation endpoint. Rate limit buckets are in-memory and reset on restart. Applying needs the same credential environment variables as the CLI, because the driver resolves secret references at apply time.
 - Issued API plan ids live in memory for 15 minutes. A restart invalidates them, and an apply after a restart gets `404`, even for a plan that was valid before. The API plan id binds desired and observed state; the applied-plan baseline stores that API id.
 - The GitHub webhook needs `git` and a local repository checkout at `webhook.repo`; it reads `intent_in_repo` at the PR head commit but never checks out the tree. It only accepts the listed pull_request actions and cannot apply.
-- mTLS gates the apply route; read routes still rely on bearer tokens. When mTLS is disabled the apply route is token-only and says so at startup. There is no panel yet.
+- mTLS gates both apply routes, JSON and panel; read routes still rely on bearer tokens. When mTLS is disabled both apply routes are token-only and startup says so. The panel has no user accounts or role administration: a configured token determines the session scope. Session keys are in memory, so a serve restart signs everyone out. The panel edits no intent or device fields; it only reviews and applies the rendered plan.
 - Metrics are process-local except the apply and repair counters, which are reconstructed from the audit log at scrape time. CLI plan and drift operations are not part of the API process's counters, and apply duration covers API applies only.
 - CI runs only hermetic checks and never the Docker integration test. Branch protection and the required status check are repository settings that the account owner must configure manually; see the README.
 - The Docker integration peers use strongSwan's kernel-netlink backend, so the host kernel must support ESP (`esp4` loaded or built in). The test no longer needs `/dev/net/tun`.

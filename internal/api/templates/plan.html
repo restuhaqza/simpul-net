@@ -1,0 +1,98 @@
+{{define "plan"}}{{template "head" .}}
+<section class="page-head">
+  <div>
+    <p class="eyebrow">Change</p>
+    <h1>Plan</h1>
+    <p class="muted">Device <span class="mono">{{.Plan.Device}}</span> · plan <span class="mono">{{.Plan.PlanID}}</span></p>
+  </div>
+</section>
+
+{{if .Err}}<div class="alert danger" role="alert"><strong>Plan unavailable:</strong> {{.Err}}</div>{{end}}
+{{if .Problems}}
+<div class="alert danger" role="alert">
+  <strong>Intent is not valid:</strong>
+  <ul class="plain">
+    {{range .Problems}}<li>{{.}}</li>{{end}}
+  </ul>
+</div>
+{{end}}
+
+<section class="card">
+  <h2>Prerequisites</h2>
+  <ul class="plain prereqs">
+    {{range .Prereqs}}
+    <li><span aria-hidden="true">{{if .OK}}✓{{else}}!{{end}}</span> <span class="{{if not .OK}}bad{{end}}">{{.Label}}</span>{{if .Detail}} <span class="muted">{{.Detail}}</span>{{end}}</li>
+    {{end}}
+  </ul>
+</section>
+
+<section class="card">
+  <h2>Changes</h2>
+  <p>{{.Plan.Summary}}</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Plan changes">
+<table>
+    <caption>Plan changes</caption>
+    <thead>
+      <tr>
+        <th scope="col">Change</th>
+        <th scope="col">Object</th>
+        <th scope="col">Field</th>
+        <th scope="col">Before</th>
+        <th scope="col">After</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Plan.Changes}}
+        {{$change := .}}
+        {{if .Fields}}
+          {{range .Fields}}
+          <tr>
+            <td>{{$change.Kind}}</td>
+            <td class="mono">{{$change.Object}}</td>
+            <td>{{.Field}}</td>
+            <td class="mono">{{.Before}}</td>
+            <td class="mono">{{.After}}</td>
+          </tr>
+          {{end}}
+        {{else}}
+        <tr>
+          <td>{{.Kind}}</td>
+          <td class="mono">{{.Object}}</td>
+          <td colspan="3" class="muted">whole object</td>
+        </tr>
+        {{end}}
+      {{else}}
+      <tr><td colspan="5" class="muted">No changes; the device matches the intent.</td></tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+  {{if .Plan.SecretHashes}}
+  <p class="muted small">Secret value hashes (short):</p>
+  <ul class="plain members">
+    {{range $name, $hash := .Plan.SecretHashes}}
+    <li><span class="mono">{{$name}}</span> <span class="mono muted">{{$hash}}</span></li>
+    {{end}}
+  </ul>
+  {{end}}
+</section>
+
+{{if .ApplyOpen}}
+<section class="card">
+  <h2>Apply</h2>
+  <form method="post" action="/apply" class="apply-form">
+    <input type="hidden" name="csrf" value="{{.Meta.CSRF}}">
+    <input type="hidden" name="plan_id" value="{{.Plan.PlanID}}">
+    <label for="apply-reason">Reason</label>
+    <textarea id="apply-reason" name="reason" rows="3" required aria-describedby="reason-help" placeholder="Ticket, change window, or why this apply is happening"></textarea>
+    <p id="reason-help" class="muted small">Required. The reason is written to the audit log.</p>
+    <button id="apply-button" type="submit" class="button">Apply plan</button>
+  </form>
+</section>
+{{else}}
+<section class="card">
+  <h2>Apply</h2>
+  <p class="alert-inline warn"><span aria-hidden="true">!</span> Your session cannot apply: it is read-only, the client certificate is missing, or the plan is unavailable.</p>
+</section>
+{{end}}
+{{template "foot" .}}{{end}}

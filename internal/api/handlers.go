@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -169,29 +170,26 @@ type driftResponse struct {
 	HealthError      string       `json:"health_error,omitempty"`
 }
 
-func (s *Server) handleDrift(w http.ResponseWriter, r *http.Request) {
+func (s *Server) driftSnapshot(ctx context.Context) (driftResponse, string, int) {
 	s.metrics.Inc(metrics.DriftTotal, s.cfg.Device)
 	s.markDrift()
-	applied, found, err := s.store.LastAppliedPlan(r.Context(), s.cfg.Device)
+	applied, found, err := s.store.LastAppliedPlan(ctx, s.cfg.Device)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not read the baseline")
-		return
+		return driftResponse{}, "could not read the baseline", http.StatusInternalServerError
 	}
 	if !found {
-		writeJSON(w, http.StatusOK, driftResponse{
+		return driftResponse{
 			Device:   s.cfg.Device,
 			Baseline: false,
 			Changes:  []changeJSON{},
-		})
-		return
+		}, "", http.StatusOK
 	}
 
-	observed, err := s.device.Read(r.Context(), s.target())
+	observed, err := s.device.Read(ctx, s.target())
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "could not read the device")
-		return
+		return driftResponse{}, "could not read the device", http.StatusBadGateway
 	}
-	health, healthErr := s.device.Health(r.Context(), s.target())
+	health, healthErr := s.device.Health(ctx, s.target())
 	if healthErr == nil {
 		s.recordHealth(health)
 	}
@@ -218,7 +216,15 @@ func (s *Server) handleDrift(w http.ResponseWriter, r *http.Request) {
 		response.HealthError = healthErr.Error()
 	}
 	response.Drift = !diff.Empty() || len(deviations) > 0 || healthErr != nil
+	return response, "", http.StatusOK
+}
 
+func (s *Server) handleDrift(w http.ResponseWriter, r *http.Request) {
+	response, message, status := s.driftSnapshot(r.Context())
+	if status != http.StatusOK {
+		writeError(w, status, message)
+		return
+	}
 	writeJSON(w, http.StatusOK, response)
 }
 
@@ -237,14 +243,14 @@ type readinessResponse struct {
 	Checks map[string]readinessCheck `json:"checks"`
 }
 
-// handleReadiness checks the store, the intent, and the daemon over vici. A
-// scrape of liveness is not enough: a process with a broken socket or an
-// invalid intent is not ready to serve.
-func (s *Server) handleReadiness(w http.ResponseWriter, r *http.Request) {
+// readiness checks the store, the intent, and the daemon over vici. A scrape
+// of liveness is not enough: a process with a broken socket or an invalid
+// intent is not ready to serve.
+func (s *Server) readiness(ctx context.Context) (readinessResponse, int) {
 	checks := make(map[string]readinessCheck)
 	ready := true
 
-	if err := s.store.DB().PingContext(r.Context()); err != nil {
+	if err := s.store.DB().PingContext(ctx); err != nil {
 		checks["store"] = readinessCheck{Error: err.Error()}
 		ready = false
 	} else {
@@ -263,7 +269,7 @@ func (s *Server) handleReadiness(w http.ResponseWriter, r *http.Request) {
 		checks["intent"] = readinessCheck{OK: true}
 	}
 
-	health, healthErr := s.device.Health(r.Context(), s.target())
+	health, healthErr := s.device.Health(ctx, s.target())
 	if healthErr != nil {
 		checks["vici"] = readinessCheck{Error: healthErr.Error()}
 		ready = false
@@ -272,13 +278,15 @@ func (s *Server) handleReadiness(w http.ResponseWriter, r *http.Request) {
 		s.recordHealth(health)
 	}
 
-	status := "ready"
-	code := http.StatusOK
 	if !ready {
-		status = "not ready"
-		code = http.StatusServiceUnavailable
+		return readinessResponse{Status: "not ready", Checks: checks}, http.StatusServiceUnavailable
 	}
-	writeJSON(w, code, readinessResponse{Status: status, Checks: checks})
+	return readinessResponse{Status: "ready", Checks: checks}, http.StatusOK
+}
+
+func (s *Server) handleReadiness(w http.ResponseWriter, r *http.Request) {
+	response, code := s.readiness(r.Context())
+	writeJSON(w, code, response)
 }
 
 // handleMetrics exposes Prometheus text. Repair counts come from the audit
@@ -342,6 +350,112 @@ type failedApplyResponse struct {
 	AuditID int64  `json:"audit_id,omitempty"`
 }
 
+// applyOutcome carries the result of an apply in a form both the JSON API and
+// the HTML panel can render.
+type applyOutcome struct {
+	Status   int
+	PlanID   string
+	Result   string
+	Summary  string
+	Error    string
+	AuditID  int64
+	Problems []string
+}
+
+// performApply is the shared apply path: plan validation, device apply, audit,
+// and baseline. Callers do authentication and request decoding themselves.
+func (s *Server) performApply(ctx context.Context, planID, reason, actor string) applyOutcome {
+	if !s.plans.known(planID) {
+		return applyOutcome{Status: http.StatusNotFound, Error: "unknown plan"}
+	}
+
+	// One apply at a time: plan, write, audit, and baseline must not
+	// interleave with another request for the same device.
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	state, problems, err := s.loadDesired()
+	if err != nil {
+		return applyOutcome{Status: http.StatusInternalServerError, Error: "could not read the intent"}
+	}
+	if len(problems) > 0 {
+		return applyOutcome{Status: http.StatusUnprocessableEntity, Error: "intent is not valid", Problems: problems}
+	}
+
+	diff, err := s.device.Plan(ctx, s.target(), state.Config)
+	if err != nil {
+		return applyOutcome{Status: http.StatusBadGateway, Error: "could not plan against the device"}
+	}
+	if planToken(diff) != planID {
+		return applyOutcome{Status: http.StatusConflict, Error: "plan is stale; request a new plan"}
+	}
+
+	applyStarted := s.now()
+	applyErr := s.device.Apply(ctx, s.target(), diff, driver.ApplyOpts{Reason: reason})
+	s.metrics.Observe(metrics.ApplyDuration, s.cfg.Device, s.now().Sub(applyStarted).Seconds())
+	result := "applied"
+	if diff.Empty() {
+		result = "noop"
+	}
+	if applyErr != nil {
+		result = "failed: " + applyErr.Error()
+	}
+
+	auditID, auditErr := s.store.RecordAudit(ctx, store.AuditRecord{
+		At:      s.now(),
+		Actor:   actor,
+		Action:  "apply",
+		Object:  s.cfg.Intent,
+		PlanID:  planID,
+		Summary: diff.Summary(),
+		Reason:  reason,
+		Result:  result,
+	})
+
+	var baselineErr error
+	if applyErr == nil {
+		baselineErr = s.store.RecordAppliedPlan(ctx, store.AppliedPlan{
+			Device:            s.cfg.Device,
+			ConfigPath:        s.cfg.SwanctlConfig,
+			PlanID:            planID,
+			At:                s.now(),
+			Config:            diff.Want(),
+			SecretFingerprint: diff.SecretFingerprint,
+		})
+	}
+
+	if applyErr != nil {
+		return applyOutcome{
+			Status:  http.StatusInternalServerError,
+			Result:  "failed",
+			Error:   "apply failed",
+			AuditID: auditID,
+		}
+	}
+	if auditErr != nil {
+		return applyOutcome{
+			Status: http.StatusInternalServerError,
+			Result: result,
+			Error:  "config applied but the audit entry failed",
+		}
+	}
+	if baselineErr != nil {
+		return applyOutcome{
+			Status:  http.StatusInternalServerError,
+			Result:  result,
+			Error:   "config applied but the baseline failed",
+			AuditID: auditID,
+		}
+	}
+	return applyOutcome{
+		Status:  http.StatusOK,
+		PlanID:  planID,
+		Result:  result,
+		Summary: diff.Summary(),
+		AuditID: auditID,
+	}
+}
+
 func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 	id, ok := identityFrom(r.Context())
 	if !ok {
@@ -363,100 +477,23 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "reason is required")
 		return
 	}
-	if !s.plans.known(request.PlanID) {
-		writeError(w, http.StatusNotFound, "unknown plan")
-		return
-	}
 
-	// One apply at a time: plan, write, audit, and baseline must not
-	// interleave with another request for the same device.
-	s.applyMu.Lock()
-	defer s.applyMu.Unlock()
-
-	state, problems, err := s.loadDesired()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not read the intent")
-		return
-	}
-	if len(problems) > 0 {
-		writeProblems(w, http.StatusUnprocessableEntity, "intent is not valid", problems)
-		return
-	}
-
-	diff, err := s.device.Plan(r.Context(), s.target(), state.Config)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "could not plan against the device")
-		return
-	}
-	if planToken(diff) != request.PlanID {
-		writeError(w, http.StatusConflict, "plan is stale; request a new plan")
-		return
-	}
-
-	applyStarted := s.now()
-	applyErr := s.device.Apply(r.Context(), s.target(), diff, driver.ApplyOpts{Reason: reason})
-	s.metrics.Observe(metrics.ApplyDuration, s.cfg.Device, s.now().Sub(applyStarted).Seconds())
-	result := "applied"
-	if diff.Empty() {
-		result = "noop"
-	}
-	if applyErr != nil {
-		result = "failed: " + applyErr.Error()
-	}
-
-	auditID, auditErr := s.store.RecordAudit(r.Context(), store.AuditRecord{
-		At:      s.now(),
-		Actor:   id.Name,
-		Action:  "apply",
-		Object:  s.cfg.Intent,
-		PlanID:  request.PlanID,
-		Summary: diff.Summary(),
-		Reason:  reason,
-		Result:  result,
-	})
-
-	var baselineErr error
-	if applyErr == nil {
-		baselineErr = s.store.RecordAppliedPlan(r.Context(), store.AppliedPlan{
-			Device:            s.cfg.Device,
-			ConfigPath:        s.cfg.SwanctlConfig,
-			PlanID:            request.PlanID,
-			At:                s.now(),
-			Config:            diff.Want(),
-			SecretFingerprint: diff.SecretFingerprint,
+	outcome := s.performApply(r.Context(), request.PlanID, reason, id.Name)
+	switch outcome.Status {
+	case http.StatusOK:
+		writeJSON(w, http.StatusOK, applyResponse{
+			PlanID:  outcome.PlanID,
+			Result:  outcome.Result,
+			Summary: outcome.Summary,
+			AuditID: outcome.AuditID,
+		})
+	case http.StatusUnprocessableEntity:
+		writeProblems(w, outcome.Status, outcome.Error, outcome.Problems)
+	default:
+		writeJSON(w, outcome.Status, failedApplyResponse{
+			Error:   outcome.Error,
+			Result:  outcome.Result,
+			AuditID: outcome.AuditID,
 		})
 	}
-
-	if applyErr != nil {
-		// The audit row keeps the driver's error; the response stays generic
-		// so a device message cannot leak credential material.
-		writeJSON(w, http.StatusInternalServerError, failedApplyResponse{
-			Error:   "apply failed",
-			Result:  "failed",
-			AuditID: auditID,
-		})
-		return
-	}
-	if auditErr != nil {
-		writeJSON(w, http.StatusInternalServerError, failedApplyResponse{
-			Error:  "config applied but the audit entry failed",
-			Result: result,
-		})
-		return
-	}
-	if baselineErr != nil {
-		writeJSON(w, http.StatusInternalServerError, failedApplyResponse{
-			Error:   "config applied but the baseline failed",
-			Result:  result,
-			AuditID: auditID,
-		})
-		return
-	}
-
-	writeJSON(w, http.StatusOK, applyResponse{
-		PlanID:  request.PlanID,
-		Result:  result,
-		Summary: diff.Summary(),
-		AuditID: auditID,
-	})
 }

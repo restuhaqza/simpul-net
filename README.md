@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/restuhaqza/simpul-net/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/restuhaqza/simpul-net/actions/workflows/ci.yml)
 
-Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 added device snapshots, `drift`, secret fingerprints, and daemon health; P3 adds an automatic `reconcile` loop, snapshot retention, and an HTTP API with scoped bearer tokens, optional apply mTLS, and a GitHub PR webhook.
+Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 added device snapshots, `drift`, secret fingerprints, and daemon health; P3 adds an automatic `reconcile` loop, snapshot retention, an HTTP API with scoped bearer tokens, optional apply mTLS, a GitHub PR webhook, and a server-rendered control panel.
 
 ## Build and test
 
@@ -183,6 +183,16 @@ curl -sS -X POST $BASE/v1/webhooks/github \
 
 The webhook requires a valid HMAC signature; without one it returns `401`, and without a configured secret it returns `503`. It plans the intent stored at the PR head commit (`git show <sha>:<intent_in_repo>`) and never applies. No API response contains a secret value: intent responses carry `psk_ref` references, and plan responses carry only short 12-character value hashes under `secret_hashes`.
 
+## Control panel
+
+`simpul serve` also serves a browser control panel for the same intent and device. It has five screens: **Overview** (readiness, tunnel health, drift, pending plan), **Tunnels** (config state and daemon state in separate columns), **Groups**, **Plan** (diff, prerequisites, reason, apply), and **Audit**. The pages are Go `html/template` with embedded CSS and htmx; there is no client build step, and every page works without JavaScript.
+
+Open `http://127.0.0.1:8080/` and enter a configured read or apply token once. The browser receives a signed `HttpOnly`, `SameSite=Strict` session cookie, marked `Secure` on TLS and valid for eight hours. A read session can view but not apply. An apply session can use the Plan screen; the page script disables the apply button until a reason is entered, and the server also rejects a missing reason. Logout and apply use a per-session CSRF token; the login form has its own signed CSRF cookie. With mTLS enabled, a panel apply also needs a verified client certificate.
+
+The panel never renders secret values or full secret hashes, only the same 12-character prefix used by `plan`. If vici is unavailable, the pages still render and say which part is unavailable instead of returning a blank page. Tables have captions and column headers, the tunnel views use ARIA tabs, and every control has a visible keyboard focus ring.
+
+The panel routes are in [docs/openapi.yaml](docs/openapi.yaml) under the `panel` tag. `go test ./internal/api` renders every page and checks login, cookie flags, CSRF rejection, read-only apply rejection, missing reasons, secret redaction, and vici-down rendering.
+
 ## Repository protection (manual)
 
 A repository file cannot enable branch protection. The account owner must set it in the GitHub UI:
@@ -207,7 +217,7 @@ internal/render              intent to swanctl.conf, with golden-file tests
 internal/driver              Driver contract, structural diff, health types, fake driver
 internal/driver/strongswan   swanctl.conf parser, vici client, secret fingerprint, integration test
 internal/store               SQLite schema, migrations, audit, snapshots, retention, applied plans
-internal/api                 HTTP API, token scopes, mTLS, GitHub webhook
+internal/api                 HTTP API, token scopes, mTLS, GitHub webhook, HTML control panel
 internal/audit               audit event types (TODO)
 testdata                     intent examples, render goldens, resolution golden
 internal/driver/strongswan/testdata/docker  strongSwan image and intents for the opt-in test

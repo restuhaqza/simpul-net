@@ -75,7 +75,12 @@ func (s *Server) authenticate(r *http.Request) (identity, bool) {
 	if token == "" {
 		return identity{}, false
 	}
+	return s.findToken(token)
+}
 
+// findToken verifies a plaintext bearer token. Login uses it after receiving a
+// token in a form, so the token is never placed in a URL or log.
+func (s *Server) findToken(token string) (identity, bool) {
 	sum := sha256.Sum256([]byte(token))
 	var matched *tokenRecord
 	for i := range s.tokens {

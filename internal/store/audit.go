@@ -60,3 +60,55 @@ func (s *Store) SetAuditResult(ctx context.Context, id int64, result string) err
 	}
 	return nil
 }
+
+// AuditEntry is one row read back for the audit screen.
+type AuditEntry struct {
+	ID      int64
+	At      time.Time
+	Actor   string
+	Action  string
+	Object  string
+	PlanID  string
+	Summary string
+	Reason  string
+	Result  string
+}
+
+// RecentAudit returns the newest rows first. The limit is clamped to 1..500.
+func (s *Store) RecentAudit(ctx context.Context, limit int) ([]AuditEntry, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, at, actor, action, object, plan_id, summary, reason, result
+		FROM audit_log ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list audit: %w", err)
+	}
+	defer rows.Close()
+
+	var entries []AuditEntry
+	for rows.Next() {
+		var (
+			entry AuditEntry
+			at    string
+		)
+		if err := rows.Scan(&entry.ID, &at, &entry.Actor, &entry.Action, &entry.Object,
+			&entry.PlanID, &entry.Summary, &entry.Reason, &entry.Result); err != nil {
+			return nil, fmt.Errorf("list audit: %w", err)
+		}
+		parsed, err := time.Parse(time.RFC3339, at)
+		if err != nil {
+			return nil, fmt.Errorf("list audit: parse time: %w", err)
+		}
+		entry.At = parsed
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list audit: %w", err)
+	}
+	return entries, nil
+}
