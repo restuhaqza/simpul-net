@@ -14,6 +14,7 @@
     {{if .Error}}<div class="alert danger" role="alert">{{.Error}}</div>{{end}}
     <form method="post" action="/login">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <input type="hidden" name="next" value="{{.Next}}">
       <label for="token">API token</label>
       <input id="token" name="token" type="password" required autocomplete="current-password" autofocus>
       <button type="submit" class="button">Sign in</button>

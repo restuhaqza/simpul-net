@@ -1,0 +1,7 @@
+.git
+.gitignore
+.amp
+simpul
+simpul-net
+web/node_modules
+web/dist

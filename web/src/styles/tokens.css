@@ -1,0 +1,22 @@
+:root {
+  --ink: #0c1512;
+  --surface: #132320;
+  --border: #1f3a33;
+  --brand: #2bb673;
+  --brand-hover: #34c982;
+  --warn: #f5a524;
+  --danger: #e5484d;
+  --text: #e8f1ed;
+  --muted: #93ada4;
+  --radius: 6px;
+  --radius-lg: 10px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --fast: 160ms;
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}

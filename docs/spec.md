@@ -318,6 +318,8 @@ Bearer tokens are stored only as `sha256:<64 hex>` digests; the plaintext token 
 
 A `read` token can never apply, even with a valid plan id and reason. The `expires_at` field is optional; an empty value means the token does not expire.
 
+The React panel uses the signed panel cookie instead of a bearer token. `GET /v1/session` exposes only the display name, scope, and per-session CSRF token, never the token digest or plaintext token. `GET /v1/overview` returns the live Overview read model: readiness, tunnel rows, drift, and the pending plan. It returns `200` with section error fields when one device read fails, so the SPA can name the unavailable data without inventing values.
+
 ### Metrics and readiness
 
 `GET /metrics` requires a read or apply bearer token and returns the Prometheus text format. The exposed series are:
@@ -348,6 +350,9 @@ Rate limiting is a per-token bucket: `rate_limit.requests_per_second` defaults t
 | --- | --- | --- | --- |
 | `GET /healthz` | none | `200` liveness | |
 | `GET /readyz` | none | `200` ready | `503` store, intent, or vici not ready |
+| `GET /app/` | none | `200` embedded React shell or asset | `404` missing asset, `503` frontend not built |
+| `GET /v1/session` | panel cookie | `200` display name, scope, and CSRF token | `401` invalid session |
+| `GET /v1/overview` | panel cookie | `200` readiness, tunnels, drift, and pending plan | `401` invalid session |
 | `GET /metrics` | read | `200` Prometheus text | `401` `429` `405` |
 | `GET /v1/intent` | read | `200` parsed intent and resolved groups | `401` `429` `422` invalid intent `500` unreadable |
 | `POST /v1/plan` | read | `200` plan id, summary, changes, short secret hashes | `401` `429` `422` `500` unreadable intent, `502` device error |
@@ -432,9 +437,24 @@ curl -sS -X POST http://127.0.0.1:8080/v1/webhooks/github \
 
 No API response contains a secret value. Intent responses carry `psk_ref` references such as `env:SIMPUL_PSK_HQ_BRANCH`; plan responses carry only short 12-character value hashes under `secret_hashes`, matching plan output. Error bodies are generic for device and credential failures.
 
+### React panel (in progress)
+
+The `/app/` route serves a React + Vite + TypeScript strict panel embedded in the Go binary. The first increment covers Overview only. It reads live data from `/v1/session` and `/v1/overview`; components receive the API response and render no sample data. Design tokens are CSS custom properties in `web/src/styles/tokens.css`, and `StatusPill`, `Card`, and `DataTable` are the shared React primitives.
+
+Vite builds into `web/dist`, `web/embed.go` embeds that directory, and the login form returns to `/app/` through `next` only after validating that the target is a local `/app/` path. A committed `web/dist/placeholder` keeps `go:embed` valid in a clean checkout. Vite empties `dist` on build and a small postbuild script restores the placeholder, while `web/dist` assets remain gitignored. The Dockerfile builds Node first, then Go, and uses a distroless runtime. The image carries the control-plane binary and panel, not strongSwan; a deployment that plans or applies must provide `swanctl` and vici through its device integration or a derived image.
+
+Development uses two processes:
+
+```sh
+go run ./cmd/simpul serve --config simpul-serve.yaml
+npm --prefix web run dev
+```
+
+Vite proxies `/v1`, `/login`, and `/logout` to `http://127.0.0.1:8080`. CI runs `npm ci` and `npm run build` before Go build, vet, format, and test. The existing HTML panel remains available at `/` and its other routes until the React screens cover all five.
+
 ### Control panel
 
-`simpul serve` also serves a server-rendered browser panel for the same intent, device, database, and driver as the API. It uses Go `html/template` with embedded CSS and htmx assets. There is no client framework, package manager, or build step. The Tunnels refresh control uses htmx, but every page has a complete server-rendered fallback and works without JavaScript.
+`simpul serve` also serves the original server-rendered browser panel for the same intent, device, database, and driver as the API. It uses Go `html/template` with embedded CSS and htmx assets. There is no client framework build step for the legacy pages. The Tunnels refresh control uses htmx, but every page has a complete server-rendered fallback and works without JavaScript.
 
 | Page | Route | Shows |
 | --- | --- | --- |
@@ -481,6 +501,7 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - **P1 (done):** strongSwan renderer, strongSwan driver, `plan`/`apply`/`observe`, audit log, live Docker verification.
 - **P2 (done):** device snapshots, `drift` against the last applied plan, secret fingerprints, direct-vici health.
 - **P3 (done):** automatic `reconcile` with a narrow repair policy, backoff, and an audit trace; snapshot and audit retention through `prune`; the HTTP API with scoped bearer tokens, token rotation, per-token rate limits, optional apply mTLS, a GitHub PR webhook, Prometheus metrics, and readiness checks; and the server-rendered control panel MVP. The OpenAPI 3.1 contract and CI checks are in place.
+- **P4 (in progress):** React + Vite panel scaffold, embedded production build, a distroless multi-stage image, `/v1/session` and `/v1/overview`, and the React Overview screen. Tunnels, Groups, Plan, and Audit remain on the legacy server-rendered routes.
 
 ## Known limitations
 
@@ -503,3 +524,6 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - CI runs only hermetic checks and never the Docker integration test. Branch protection and the required status check are repository settings that the account owner must configure manually; see the README.
 - The Docker integration peers use strongSwan's kernel-netlink backend, so the host kernel must support ESP (`esp4` loaded or built in). The test no longer needs `/dev/net/tun`.
 - The E2E script cannot force the store readiness check to fail by removing or chmodding the SQLite file behind a live process, because `Ping` runs `SELECT 1` on the open handle. It reports a skip for that one probe; the vici `503` path is still exercised. The store failure branch would need an in-process test or a deliberate failpoint. The script uses HTTP cookies and forms for the panel, not a browser accessibility or visual matrix.
+- The React migration covers Overview only. Tunnels, Groups, Plan, and Audit are still server-rendered at the legacy routes, and the React nav links to them. Applying from the React panel is not implemented yet; the pending plan links to the legacy Plan screen.
+- A clean checkout builds from the embed placeholder and serves `503` at `/app/` until `npm --prefix web run build` runs. CI and the Dockerfile build the frontend first, so shipped binaries contain the real shell.
+- The distroless image contains the control-plane binary and embedded web assets, not strongSwan, `swanctl`, or charon. Planning and applying inside that container needs a derived image or a device integration that provides `swanctl` and the vici socket.

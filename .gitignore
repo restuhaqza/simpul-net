@@ -25,3 +25,8 @@ go.work.sum
 /simpul
 /simpul-net
 /dist/
+
+# React panel build output. The committed placeholder keeps go:embed valid.
+web/node_modules/
+web/dist/*
+!web/dist/placeholder
