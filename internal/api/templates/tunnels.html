@@ -1,7 +1,7 @@
 {{define "tunnels"}}{{template "head" .}}
 <section class="page-head">
   <div>
-    <p class="eyebrow">Policy</p>
+    <p class="eyebrow">Observe</p>
     <h1>Tunnels</h1>
     <p class="muted">Config state comes from the applied intent; daemon state comes from vici.</p>
   </div>
@@ -26,8 +26,6 @@
         <th scope="col">Tunnel</th>
         <th scope="col">Config state</th>
         <th scope="col">Daemon state</th>
-        <th scope="col">Loaded</th>
-        <th scope="col">SA state</th>
       </tr>
     </thead>
     <tbody>
@@ -36,11 +34,9 @@
         <th scope="row" class="mono">{{.Name}}</th>
         <td>{{.ConfigState}}</td>
         <td>{{.DaemonState}}</td>
-        <td><span class="state {{if .Loaded}}ok{{else}}bad{{end}}"><span aria-hidden="true">{{if .Loaded}}✓{{else}}✕{{end}}</span> {{if .Loaded}}yes{{else}}no{{end}}</span></td>
-        <td><span class="state">{{stateMark .State}} {{stateText .State}}</span></td>
       </tr>
       {{else}}
-      <tr><td colspan="5" class="muted">No tunnels match this view.</td></tr>
+      <tr><td colspan="3" class="muted">No tunnels match this view.</td></tr>
       {{end}}
     </tbody>
   </table>

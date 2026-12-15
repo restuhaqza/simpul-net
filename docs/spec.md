@@ -414,15 +414,15 @@ No API response contains a secret value. Intent responses carry `psk_ref` refere
 | Page | Route | Shows |
 | --- | --- | --- |
 | Login | `GET /login`, `POST /login` | one-time API token form |
-| Overview | `GET /` | readiness, loaded/managed tunnels, drift or no baseline, pending plan |
-| Tunnels | `GET /tunnels` | separate config-state and daemon-state columns, with `all`, `idle`, and `not-loaded` views |
+| Overview | `GET /` | readiness, loaded/managed tunnels, drift or no baseline, pending plan, managed tunnel list, recent audit |
+| Tunnels | `GET /tunnels` | config-state and daemon-state columns, with `all`, `idle`, and `not-loaded` views |
 | Groups | `GET /groups` | resolved groups, selectors, owners, and members |
 | Plan | `GET /plan` | per-device diff, secret hash prefixes, prerequisites, reason, apply control |
-| Audit | `GET /audit` | the newest 100 audit rows, including reconcile results |
+| Audit | `GET /audit` | the newest 100 audit rows, with object and summary under the reason |
 | Logout | `POST /logout` | clears the browser session |
 | Apply | `POST /apply` | applies a planned change with the operator's reason |
 
-The login form accepts a configured read or apply token. A read session can view every page but cannot apply: Plan shows the apply button disabled with the reason. An apply session sees the reason field and apply button on Plan. The page script disables the button until a reason is entered; without JavaScript the button is usable, and the server still rejects an empty reason. When mTLS is enabled, the panel apply also requires a verified client certificate, matching `POST /v1/apply`.
+The login form accepts a configured read or apply token. A read session can view every page but cannot apply: Plan shows the apply button disabled with the reason. An apply session sees the reason field and apply button on Plan. The button names the effect, for example `Apply 1 change to hq-fw`. The page script disables the button until a reason is entered; without JavaScript the button is usable, and the server still rejects an empty reason. When mTLS is enabled, the panel apply also requires a verified client certificate, matching `POST /v1/apply`.
 
 The browser session is a signed cookie named `simpul_panel_session`: HMAC-SHA256 with a key generated at `serve` startup, `HttpOnly`, `SameSite=Strict`, `Secure` on TLS, and an eight-hour lifetime. The signing key is in memory, so a serve restart signs everyone out. The login form carries a short-lived signed login CSRF cookie. Every session page embeds a per-session CSRF token; logout and apply reject a missing or wrong token with `403`. Unauthenticated page requests redirect to `/login` with `303`.
 

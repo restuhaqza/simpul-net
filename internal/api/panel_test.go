@@ -223,11 +223,11 @@ func TestPanelPagesRenderWithReadSession(t *testing.T) {
 		path string
 		want []string
 	}{
-		{"/", []string{"Overview", "Readiness", "Drift", "Pending plan", "no baseline", "0 / 2", `aria-label="Summary"`}},
-		{"/tunnels", []string{"Tunnels", `<th scope="col">Config state</th>`, `<th scope="col">Daemon state</th>`, `role="tablist"`, `role="tabpanel"`, "hq-branch-primary"}},
-		{"/groups", []string{"Groups", `<th scope="col">Group</th>`, "hq-prod", "10.10.0.0/24"}},
-		{"/plan", []string{"Plan", "Prerequisites", "add connection hq-branch-primary", "read-only sessions cannot apply", "This session is read-only", `id="apply-button"`, "disabled", "hq-fw", "button.disabled = true"}},
-		{"/audit", []string{"Audit", "Recent audit entries", `<th scope="col">Time</th>`, "No audit rows yet."}},
+		{"/", []string{"Observe", "Overview", "Readiness", "Drift", "Pending plan", "no baseline", "0 / 2", "Recent audit", "Managed tunnels", `aria-label="Summary"`}},
+		{"/tunnels", []string{"Observe", "Tunnels", `<th scope="col">Config state</th>`, `<th scope="col">Daemon state</th>`, `role="tablist"`, `role="tabpanel"`, "hq-branch-primary"}},
+		{"/groups", []string{"Observe", "Groups", `<th scope="col">Group</th>`, "hq-prod", "10.10.0.0/24"}},
+		{"/plan", []string{"Change", "Plan", "Prerequisites", `class="prereq-detail muted"`, "add connection hq-branch-primary", "read-only sessions cannot apply", "This session is read-only", `id="apply-button"`, "Apply 4 changes to hq-fw", "disabled", "hq-fw", "button.disabled = true"}},
+		{"/audit", []string{"Audit", "Recent audit entries", `<th scope="col">Time</th>`, `<th scope="col">Reason</th>`, "No audit rows yet."}},
 	}
 	for _, page := range pages {
 		t.Run(page.path, func(t *testing.T) {
@@ -245,7 +245,7 @@ func TestPanelPagesRenderWithReadSession(t *testing.T) {
 				t.Fatalf("GET %s X-Frame-Options = %q", page.path, frame)
 			}
 			body := recorder.Body.String()
-			for _, want := range append([]string{"Skip to main content", `<nav aria-label="Primary">`}, page.want...) {
+			for _, want := range append([]string{"Skip to main content", `class="brand-mark"`, `<nav aria-label="Primary">`}, page.want...) {
 				if !strings.Contains(body, want) {
 					t.Fatalf("GET %s missing %q", page.path, want)
 				}
@@ -258,6 +258,12 @@ func TestPanelPagesRenderWithReadSession(t *testing.T) {
 			if panelFullHash.MatchString(body) {
 				t.Fatalf("GET %s rendered a full 64-character hash", page.path)
 			}
+			if page.path == "/tunnels" && (strings.Contains(body, ">Loaded<") || strings.Contains(body, ">SA state<")) {
+				t.Fatal("tunnels page still renders duplicate loaded/SA columns")
+			}
+			if page.path == "/audit" && (strings.Contains(body, ">Object<") || strings.Contains(body, ">Summary<")) {
+				t.Fatal("audit page still renders separate object/summary columns")
+			}
 		})
 	}
 
@@ -269,11 +275,16 @@ func TestPanelPagesRenderWithReadSession(t *testing.T) {
 		"--ink: #0C1512", "--surface: #132320", "--border: #1F3A33",
 		"--brand: #2BB673", "--warn: #F5A524", "--danger: #E5484D",
 		"--text: #E8F1ED", "--muted: #93ADA4", "--radius: 6px", "--radius-lg: 10px",
-		"JetBrains Mono", ":focus-visible", ".table-wrap",
+		"JetBrains Mono", ":focus-visible", ".table-wrap", ".overview-layout",
+		".topbar-inner", ".apply-form { max-width: 560px; }", "--ease-out",
+		"transform: scale(0.97)", "@media (hover: hover) and (pointer: fine)",
 	} {
 		if !strings.Contains(css.Body.String(), token) {
 			t.Fatalf("panel.css missing %q", token)
 		}
+	}
+	if strings.Contains(css.Body.String(), "border-radius: 3px") {
+		t.Fatal("focus styles must not change the element radius")
 	}
 	if script := a.panelRequest(http.MethodGet, "/static/htmx.min.js", nil, nil); script.Code != http.StatusOK {
 		t.Fatalf("GET /static/htmx.min.js = %d", script.Code)
@@ -303,7 +314,7 @@ func TestPanelApplyRejectsUnsafeRequests(t *testing.T) {
 	applyCookies := loginPanel(t, a, "apply-token")
 	applyPlanID, applyCSRF := panelPlanForm(t, a, applyCookies)
 	applyPage := a.panelRequest(http.MethodGet, "/plan", applyCookies, nil)
-	for _, want := range []string{`<label for="apply-reason">Reason</label>`, `name="reason"`, `id="apply-button"`, `action="/apply"`} {
+	for _, want := range []string{`<label for="apply-reason">Reason</label>`, `name="reason"`, `id="apply-button"`, `action="/apply"`, "Apply 4 changes to hq-fw"} {
 		if !strings.Contains(applyPage.Body.String(), want) {
 			t.Fatalf("apply plan page missing %q", want)
 		}

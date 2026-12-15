@@ -28,11 +28,13 @@ var panelStatic = func() http.Handler {
 }()
 
 var panelTemplates = template.Must(template.New("panel").Funcs(template.FuncMap{
-	"join":      strings.Join,
-	"short":     shortPanelHash,
-	"at":        formatPanelTime,
-	"stateText": panelStateText,
-	"stateMark": panelStateMark,
+	"join":            strings.Join,
+	"short":           shortPanelHash,
+	"at":              formatPanelTime,
+	"stateText":       panelStateText,
+	"stateMark":       panelStateMark,
+	"resultClass":     panelResultClass,
+	"hasSecretChange": hasSecretChange,
 	"plural": func(n int, one, many string) string {
 		if n == 1 {
 			return one
@@ -62,7 +64,8 @@ type overviewData struct {
 	Device      string
 	Readiness   readinessResponse
 	ReadinessOK bool
-	Health      []driver.ConnectionHealth
+	Tunnels     []tunnelRow
+	TunnelErr   string
 	HealthErr   string
 	Loaded      int
 	Total       int
@@ -72,6 +75,8 @@ type overviewData struct {
 	PlanChanges int
 	PlanErr     string
 	PlanID      string
+	RecentAudit []store.AuditEntry
+	AuditErr    string
 }
 
 type tunnelRow struct {
@@ -114,6 +119,7 @@ type planData struct {
 	Err                string
 	Prereqs            []panelPrereq
 	ApplyOpen          bool
+	ApplyLabel         string
 	ApplyBlockedReason string
 }
 
@@ -161,6 +167,28 @@ func panelStateMark(state driver.SAState) string {
 		return "◐"
 	default:
 		return "○"
+	}
+}
+
+func hasSecretChange(changes []changeJSON) bool {
+	for _, change := range changes {
+		if strings.HasPrefix(change.Object, "secret ") {
+			return true
+		}
+	}
+	return false
+}
+
+func panelResultClass(result string) string {
+	switch result {
+	case "applied", "repaired", "clean":
+		return "ok"
+	case "noop":
+		return "muted"
+	case "repairing":
+		return "warn"
+	default:
+		return "bad"
 	}
 }
 

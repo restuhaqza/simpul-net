@@ -17,16 +17,22 @@
 </div>
 {{end}}
 
-<section class="card">
+<section class="card plan-card">
   <h2>Prerequisites</h2>
   <ul class="plain prereqs">
     {{range .Prereqs}}
-    <li><span aria-hidden="true">{{if .OK}}✓{{else}}!{{end}}</span> <span class="{{if not .OK}}bad{{end}}">{{.Label}}</span>{{if .Detail}} <span class="muted">{{.Detail}}</span>{{end}}</li>
+    <li>
+      <span aria-hidden="true">{{if .OK}}✓{{else}}!{{end}}</span>
+      <span class="prereq-text">
+        <span class="prereq-label {{if not .OK}}bad{{end}}">{{.Label}}</span>
+        {{if .Detail}}<span class="prereq-detail muted">{{.Detail}}</span>{{end}}
+      </span>
+    </li>
     {{end}}
   </ul>
 </section>
 
-<section class="card">
+<section class="card plan-card">
   <h2>Changes</h2>
   <p>{{.Plan.Summary}}</p>
   <div class="table-wrap" tabindex="0" role="region" aria-label="Plan changes">
@@ -67,7 +73,7 @@
     </tbody>
   </table>
 </div>
-  {{if .Plan.SecretHashes}}
+  {{if and .Plan.SecretHashes (hasSecretChange .Plan.Changes)}}
   <p class="muted small">Secret value hashes (short):</p>
   <ul class="plain members">
     {{range $name, $hash := .Plan.SecretHashes}}
@@ -78,22 +84,22 @@
 </section>
 
 {{if .ApplyOpen}}
-<section class="card">
+<section class="card plan-card">
   <h2>Apply</h2>
   <form method="post" action="/apply" class="apply-form">
     <input type="hidden" name="csrf" value="{{.Meta.CSRF}}">
     <input type="hidden" name="plan_id" value="{{.Plan.PlanID}}">
     <label for="apply-reason">Reason</label>
-    <textarea id="apply-reason" name="reason" rows="3" required aria-describedby="reason-help" placeholder="Ticket, change window, or why this apply is happening"></textarea>
+    <textarea id="apply-reason" name="reason" rows="2" required aria-describedby="reason-help" placeholder="Ticket, change window, or why this apply is happening"></textarea>
     <p id="reason-help" class="muted small">Required. The reason is written to the audit log.</p>
-    <button id="apply-button" type="submit" class="button">Apply plan</button>
+    <button id="apply-button" type="submit" class="button">{{.ApplyLabel}}</button>
   </form>
 </section>
 {{else}}
-<section class="card">
+<section class="card plan-card">
   <h2>Apply</h2>
   <p class="alert-inline warn"><span aria-hidden="true">!</span> {{.ApplyBlockedReason}}</p>
-  <button id="apply-button" type="button" class="button" disabled aria-disabled="true">Apply plan</button>
+  <button id="apply-button" type="button" class="button" disabled aria-disabled="true">{{.ApplyLabel}}</button>
 </section>
 {{end}}
 {{template "foot" .}}{{end}}
