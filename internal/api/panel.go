@@ -77,15 +77,15 @@ type overviewData struct {
 }
 
 type tunnelRow struct {
-	Name        string
-	ConfigState string
-	DaemonState string
-	Loaded      bool
-	State       driver.SAState
-	Children    int
-	Local       string
-	Remote      string
-	Unmanaged   bool
+	Name        string         `json:"name"`
+	ConfigState string         `json:"config_state"`
+	DaemonState string         `json:"daemon_state"`
+	Loaded      bool           `json:"loaded"`
+	State       driver.SAState `json:"state"`
+	Children    int            `json:"children"`
+	Local       string         `json:"local"`
+	Remote      string         `json:"remote"`
+	Unmanaged   bool           `json:"unmanaged,omitempty"`
 }
 
 type tunnelTab struct {
@@ -128,6 +128,7 @@ type auditData struct {
 
 type loginData struct {
 	CSRF  string
+	Next  string
 	Error string
 }
 

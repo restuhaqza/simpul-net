@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/restuhaqza/simpul-net/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/restuhaqza/simpul-net/actions/workflows/ci.yml)
 
-Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 added device snapshots, `drift`, secret fingerprints, and daemon health; P3 adds an automatic `reconcile` loop, snapshot retention, an HTTP API with scoped bearer tokens, optional apply mTLS, a GitHub PR webhook, and a server-rendered control panel.
+Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 added device snapshots, `drift`, secret fingerprints, and daemon health; P3 adds an automatic `reconcile` loop, snapshot retention, an HTTP API with scoped bearer tokens, optional apply mTLS, a GitHub PR webhook, and a server-rendered control panel. P4 starts the React + Vite panel migration at `/app/`.
 
 ![Simpul control panel overview showing tunnel health, drift, pending plan, and recent audit](docs/screenshots/panel-overview.png)
 
@@ -53,6 +53,41 @@ That variant runs strongSwan's userland `kernel-libipsec` backend, which encrypt
 For a rerunnable end-to-end matrix, run `scripts/e2e.sh`. It builds the real binary, starts two strongSwan peers in Docker, runs the CLI and a real `simpul serve`, and prints a PASS/FAIL row for CLI commands, drift, every reconcile repair class, API auth and conflict responses, the panel, SIGHUP, and snapshot/audit retention. It exits non-zero if any executed check fails. The store-readiness probe is skipped when the host cannot make an open SQLite handle fail externally; vici-readiness failure is exercised.
 
 The script needs Docker with `NET_ADMIN` and a host kernel with ESP support. It does not need `/dev/net/tun`, and it is not part of CI. It creates its own network, containers, database, and temporary directory, then removes them; set `SIMPUL_E2E_KEEP=1` to keep the artifacts. See [docs/spec.md](docs/spec.md#end-to-end-acceptance-script) for the covered matrix and current limits.
+
+## React panel
+
+The migration to a React + Vite control panel starts at `/app/`. Its first screen is Overview, reading live readiness, tunnel health, drift, and the pending plan from JSON endpoints. The existing server-rendered panel remains at `/`, `/tunnels`, `/groups`, `/plan`, and `/audit` until the React screens cover all five.
+
+`web/` contains Vite, React 19, and TypeScript in strict mode. Design tokens live in `web/src/styles/tokens.css`; the React components use those CSS custom properties. Vite builds to `web/dist`, and `web/embed.go` embeds that directory into the Go binary. The committed `web/dist/placeholder` keeps `go:embed` valid in a clean checkout before npm runs; the build empties and recreates `dist`, then restores the placeholder, while `web/dist` contents stay gitignored.
+
+Run the two development processes in separate terminals:
+
+```sh
+go run ./cmd/simpul serve --config simpul-serve.yaml
+npm --prefix web run dev
+```
+
+Open `http://127.0.0.1:5173/app/`. Vite proxies `/v1`, `/login`, and `/logout` to the Go server on port 8080. Override the target with `SIMPUL_DEV_SERVER`.
+
+For a production build:
+
+```sh
+npm --prefix web run build
+go build -o simpul ./cmd/simpul
+```
+
+The Dockerfile is a multi-stage build: Node builds the web panel, Go builds a static binary with the real `web/dist` embedded, and the runtime is distroless. One binary and one container serve the API and both panels.
+
+```sh
+docker build -t simpul .
+docker run --rm -p 8080:8080 \
+  -v "$PWD/simpul-serve.yaml:/etc/simpul/serve.yaml:ro" \
+  simpul
+```
+
+The image contains the control-plane binary and embedded panel, not strongSwan. A deployment that plans or applies must provide `swanctl` and the charon vici socket through its device integration or a derived image.
+
+The React session bootstrap uses two cookie-authenticated endpoints: `GET /v1/session` returns the display name, scope, and per-session CSRF token, and `GET /v1/overview` returns the live Overview read model. The login form honors `/login?next=/app/` and rejects off-site redirects. CI builds `web/` before `go build` and `go test`, so the embedded assets are real in CI.
 
 ## Commands
 
@@ -195,7 +230,7 @@ The webhook requires a valid HMAC signature; without one it returns `401`, and w
 
 ## Control panel
 
-`simpul serve` also serves a browser control panel for the same intent and device. It has five screens: **Overview** (readiness, tunnel health, drift, plan link), **Tunnels** (config state and daemon state in separate columns), **Groups**, **Plan** (diff, prerequisites, reason, apply), and **Audit**. The pages are Go `html/template` with embedded CSS and htmx; there is no client build step, and every page works without JavaScript.
+`simpul serve` also serves the original browser control panel for the same intent and device. It has five screens: **Overview** (readiness, tunnel health, drift, plan link), **Tunnels** (config state and daemon state in separate columns), **Groups**, **Plan** (diff, prerequisites, reason, apply), and **Audit**. The pages are Go `html/template` with embedded CSS and htmx; there is no client build step, and every page works without JavaScript. The React migration is served alongside it at `/app/`.
 
 Open `http://127.0.0.1:8080/` and enter a configured read or apply token once. The browser receives a signed `HttpOnly`, `SameSite=Strict` session cookie, marked `Secure` on TLS and valid for eight hours. `panel.cookie_secure: true` also marks cookies Secure when TLS terminates in front of serve. Sessions are bound to the token digest: rotating or removing the token ends the browser session on its next request. A read session can view but not apply; Plan shows the apply button disabled with the reason. An apply session can use the Plan screen; the button names the effect, such as `Apply 1 change to hq-fw`. The page script disables it until a reason is entered, and the server also rejects a missing reason. Logout and apply use a per-session CSRF token; the login form has its own signed CSRF cookie. With mTLS enabled, a panel apply also needs a verified client certificate.
 
@@ -229,9 +264,11 @@ internal/driver/strongswan   swanctl.conf parser, vici client, secret fingerprin
 internal/store               SQLite schema, migrations, audit, snapshots, retention, applied plans
 internal/api                 HTTP API, token scopes, mTLS, GitHub webhook, HTML control panel
 internal/audit               audit event types (TODO)
+web                          Vite + React + TypeScript panel and embedded dist placeholder
 testdata                     intent examples, render goldens, resolution golden
 internal/driver/strongswan/testdata/docker  strongSwan image and intents for the opt-in test
 scripts/e2e.sh                rerunnable Docker and real-process acceptance matrix
+Dockerfile                   multi-stage Node + Go build with a distroless runtime
 docs/spec.md                 specification summary
 ```
 

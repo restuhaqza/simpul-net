@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Simpul HTTP API
-  version: 0.3.0
+  version: 0.4.0
   description: |
     HTTP surface for one Simpul intent and one device. Bearer tokens are
     configured as SHA-256 digests with read or apply scope. The apply route
@@ -22,6 +22,88 @@ tags:
   - name: webhook
   - name: panel
 paths:
+  /app/:
+    get:
+      operationId: getWebPanel
+      tags: [panel]
+      summary: Embedded React control panel shell and assets
+      description: |
+        Serves the Vite build embedded in the Go binary. Unknown non-asset paths
+        fall back to index.html for future client-side routes. A checkout whose
+        frontend has not been built contains only the embed placeholder and
+        returns 503.
+      security: []
+      responses:
+        "200":
+          description: Embedded HTML shell or JavaScript/CSS asset.
+          content:
+            text/html:
+              schema:
+                type: string
+            application/javascript:
+              schema:
+                type: string
+            text/css:
+              schema:
+                type: string
+        "404":
+          description: A requested asset does not exist.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "503":
+          description: The frontend build is absent; only the embed placeholder is present.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /v1/session:
+    get:
+      operationId: getPanelSession
+      tags: [panel]
+      summary: Read the signed browser session identity and CSRF token
+      description: |
+        Requires the HttpOnly panel session cookie. Returns only the display
+        name, scope, and per-session CSRF token, never the token digest or
+        plaintext API token.
+      security:
+        - panelSession: []
+      responses:
+        "200":
+          description: The current panel session.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PanelSession"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /v1/overview:
+    get:
+      operationId: getWebOverview
+      tags: [panel]
+      summary: Read live readiness, tunnel health, drift, and pending plan for the React panel
+      description: |
+        Requires the HttpOnly panel session cookie. Always returns 200 with
+        per-section error fields when one live device read fails, so the panel
+        can explain which section is unavailable without rendering fake data.
+      security:
+        - panelSession: []
+      responses:
+        "200":
+          description: Live Overview data for one device.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebOverview"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
   /:
     get:
       operationId: getPanelOverview
@@ -131,6 +213,14 @@ paths:
       tags: [panel]
       summary: HTML login form with a signed login CSRF cookie
       security: []
+      parameters:
+        - name: next
+          in: query
+          required: false
+          description: Same-origin panel path to return to after login; only /app/ paths are accepted.
+          schema:
+            type: string
+            example: /app/
       responses:
         "200":
           description: Login page.
@@ -685,6 +775,9 @@ components:
         token:
           type: string
           format: password
+        next:
+          type: string
+          description: Optional same-origin panel path; only /app/ paths are honored.
     PanelApplyForm:
       type: object
       required: [csrf, plan_id, reason]
@@ -694,6 +787,73 @@ components:
         plan_id:
           type: string
         reason:
+          type: string
+    PanelSession:
+      type: object
+      required: [name, scope, csrf]
+      properties:
+        name:
+          type: string
+        scope:
+          type: string
+          enum: [read, apply]
+        csrf:
+          type: string
+          description: Per-session token for panel mutations such as logout and apply.
+    PanelTunnel:
+      type: object
+      required: [name, config_state, daemon_state, loaded, state, children, local, remote]
+      properties:
+        name:
+          type: string
+        config_state:
+          type: string
+        daemon_state:
+          type: string
+        loaded:
+          type: boolean
+        state:
+          type: string
+          enum: [installed, established, absent]
+        children:
+          type: integer
+        local:
+          type: string
+        remote:
+          type: string
+        unmanaged:
+          type: boolean
+    WebOverview:
+      type: object
+      required: [device, readiness, ready, loaded, total, tunnels, drift, drift_count, plan]
+      properties:
+        device:
+          type: string
+        readiness:
+          $ref: "#/components/schemas/Readiness"
+        ready:
+          type: boolean
+        loaded:
+          type: integer
+        total:
+          type: integer
+        tunnels:
+          type: array
+          items:
+            $ref: "#/components/schemas/PanelTunnel"
+        health_error:
+          type: string
+        intent_error:
+          type: string
+        drift:
+          $ref: "#/components/schemas/Drift"
+        drift_error:
+          type: string
+        drift_count:
+          type: integer
+        plan:
+          $ref: "#/components/schemas/Plan"
+        plan_error:
           type: string
     Status:
       type: object

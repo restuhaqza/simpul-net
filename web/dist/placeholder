@@ -1,0 +1,3 @@
+This committed placeholder keeps web/dist present so go:embed compiles from a
+clean checkout before npm has run. A frontend build replaces the placeholder
+assets and recreates this file through scripts/ensure-placeholder.mjs.

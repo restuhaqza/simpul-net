@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"path"
 	"sort"
 	"strings"
 
@@ -292,9 +293,31 @@ func (s *Server) handlePanelAudit(w http.ResponseWriter, r *http.Request) {
 	s.renderPanel(w, http.StatusOK, "audit", data)
 }
 
+// safePanelNext limits post-login redirects to the React panel. The legacy
+// panel uses the default root path.
+func safePanelNext(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "/app" {
+		return "/app/"
+	}
+	if !strings.HasPrefix(value, "/app/") || strings.Contains(value, "//") ||
+		strings.ContainsAny(value, "\r\n") {
+		return "/"
+	}
+	cleaned := path.Clean(value)
+	if cleaned == "/app" {
+		return "/app/"
+	}
+	if cleaned != value || !strings.HasPrefix(cleaned, "/app/") {
+		return "/"
+	}
+	return cleaned
+}
+
 func (s *Server) handlePanelLoginGet(w http.ResponseWriter, r *http.Request) {
+	next := safePanelNext(r.URL.Query().Get("next"))
 	if _, ok := s.readPanelSession(r); ok {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+		http.Redirect(w, r, next, http.StatusSeeOther)
 		return
 	}
 	csrf, err := s.setLoginCSRF(w, r)
@@ -302,22 +325,23 @@ func (s *Server) handlePanelLoginGet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not create login form", http.StatusInternalServerError)
 		return
 	}
-	s.renderPanel(w, http.StatusOK, "login", loginData{CSRF: csrf})
+	s.renderPanel(w, http.StatusOK, "login", loginData{CSRF: csrf, Next: next})
 }
 
 func (s *Server) handlePanelLoginPost(w http.ResponseWriter, r *http.Request) {
+	next := safePanelNext(r.PostFormValue("next"))
 	if !s.loginCSRFValid(w, r) {
-		s.renderPanel(w, http.StatusForbidden, "login", loginData{Error: "The login form expired. Reload and try again."})
+		s.renderPanel(w, http.StatusForbidden, "login", loginData{Next: next, Error: "The login form expired. Reload and try again."})
 		return
 	}
 	token := strings.TrimSpace(r.PostFormValue("token"))
 	if token == "" {
-		s.renderPanel(w, http.StatusUnauthorized, "login", loginData{CSRF: r.PostFormValue("csrf"), Error: "Invalid token."})
+		s.renderPanel(w, http.StatusUnauthorized, "login", loginData{CSRF: r.PostFormValue("csrf"), Next: next, Error: "Invalid token."})
 		return
 	}
 	identity, ok := s.findToken(token)
 	if !ok {
-		s.renderPanel(w, http.StatusUnauthorized, "login", loginData{CSRF: r.PostFormValue("csrf"), Error: "Invalid token."})
+		s.renderPanel(w, http.StatusUnauthorized, "login", loginData{CSRF: r.PostFormValue("csrf"), Next: next, Error: "Invalid token."})
 		return
 	}
 	session, err := s.newPanelSession(identity)
@@ -330,7 +354,7 @@ func (s *Server) handlePanelLoginPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setPanelCookie(w, r, panelLoginCSRFCookie, "", -1)
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
 func (s *Server) handlePanelLogout(w http.ResponseWriter, r *http.Request) {

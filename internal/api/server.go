@@ -174,6 +174,9 @@ func (s *Server) routes() []route {
 	return []route{
 		{http.MethodGet, "/healthz", http.HandlerFunc(s.handleLiveness)},
 		{http.MethodGet, "/readyz", http.HandlerFunc(s.handleReadiness)},
+		{http.MethodGet, "/app/", http.HandlerFunc(s.handleSPA)},
+		{http.MethodGet, "/v1/session", http.HandlerFunc(s.handleWebSession)},
+		{http.MethodGet, "/v1/overview", http.HandlerFunc(s.handleWebOverview)},
 		{http.MethodGet, "/metrics", s.requireRead(http.HandlerFunc(s.handleMetrics))},
 		{http.MethodGet, "/v1/intent", s.requireRead(http.HandlerFunc(s.handleIntent))},
 		{http.MethodPost, "/v1/plan", s.requireRead(http.HandlerFunc(s.handlePlan))},
