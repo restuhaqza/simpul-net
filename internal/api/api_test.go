@@ -549,6 +549,8 @@ func TestLoadConfigParsesTokenHashAndExpiry(t *testing.T) {
 listen: "127.0.0.1:0"
 intent: intent.yaml
 device: hq-fw
+panel:
+  cookie_secure: true
 tokens:
   - name: reader
     scope: read
@@ -568,6 +570,9 @@ tokens:
 	}
 	if len(cfg.Tokens) != 1 || cfg.Tokens[0].Name != "reader" {
 		t.Fatalf("tokens = %+v", cfg.Tokens)
+	}
+	if !cfg.Panel.CookieSecure {
+		t.Fatal("panel.cookie_secure did not load")
 	}
 	want := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
 	if !cfg.Tokens[0].ExpiresAt.Equal(want) {

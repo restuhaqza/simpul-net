@@ -171,6 +171,13 @@ type driftResponse struct {
 }
 
 func (s *Server) driftSnapshot(ctx context.Context) (driftResponse, string, int) {
+	return s.driftSnapshotWith(ctx, nil, nil)
+}
+
+// driftSnapshotWith accepts health already read by the caller. A nil health
+// asks for a fresh read after the baseline is found, so a no-baseline API drift
+// request still avoids touching the daemon.
+func (s *Server) driftSnapshotWith(ctx context.Context, health *driver.Health, healthErr error) (driftResponse, string, int) {
 	s.metrics.Inc(metrics.DriftTotal, s.cfg.Device)
 	s.markDrift()
 	applied, found, err := s.store.LastAppliedPlan(ctx, s.cfg.Device)
@@ -189,9 +196,12 @@ func (s *Server) driftSnapshot(ctx context.Context) (driftResponse, string, int)
 	if err != nil {
 		return driftResponse{}, "could not read the device", http.StatusBadGateway
 	}
-	health, healthErr := s.device.Health(ctx, s.target())
+	if health == nil {
+		fresh, freshErr := s.device.Health(ctx, s.target())
+		health, healthErr = &fresh, freshErr
+	}
 	if healthErr == nil {
-		s.recordHealth(health)
+		s.recordHealth(*health)
 	}
 
 	// Compare baseline to current state, so before is the plan and after is
@@ -199,7 +209,7 @@ func (s *Server) driftSnapshot(ctx context.Context) (driftResponse, string, int)
 	diff := driver.Compare(applied.Config, observed)
 	var deviations []string
 	if healthErr == nil {
-		deviations = driver.HealthDeviations(applied.Config, health)
+		deviations = driver.HealthDeviations(applied.Config, *health)
 	}
 
 	response := driftResponse{
@@ -209,7 +219,7 @@ func (s *Server) driftSnapshot(ctx context.Context) (driftResponse, string, int)
 		AppliedAt:        applied.At.UTC().Format(time.RFC3339),
 		ConfigMatches:    diff.Empty(),
 		Changes:          renderChanges(diff.Changes),
-		Health:           renderHealth(health),
+		Health:           renderHealth(*health),
 		DaemonDeviations: deviations,
 	}
 	if healthErr != nil {
@@ -247,6 +257,11 @@ type readinessResponse struct {
 // of liveness is not enough: a process with a broken socket or an invalid
 // intent is not ready to serve.
 func (s *Server) readiness(ctx context.Context) (readinessResponse, int) {
+	health, healthErr := s.device.Health(ctx, s.target())
+	return s.readinessWith(ctx, health, healthErr)
+}
+
+func (s *Server) readinessWith(ctx context.Context, health driver.Health, healthErr error) (readinessResponse, int) {
 	checks := make(map[string]readinessCheck)
 	ready := true
 
@@ -269,7 +284,6 @@ func (s *Server) readiness(ctx context.Context) (readinessResponse, int) {
 		checks["intent"] = readinessCheck{OK: true}
 	}
 
-	health, healthErr := s.device.Health(ctx, s.target())
 	if healthErr != nil {
 		checks["vici"] = readinessCheck{Error: healthErr.Error()}
 		ready = false

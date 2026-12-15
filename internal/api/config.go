@@ -33,8 +33,15 @@ type Config struct {
 	DB            string          `yaml:"db"`
 	Tokens        []Token         `yaml:"tokens"`
 	RateLimit     RateLimitConfig `yaml:"rate_limit"`
+	Panel         PanelConfig     `yaml:"panel"`
 	MTLS          MTLSConfig      `yaml:"mtls"`
 	Webhook       WebhookConfig   `yaml:"webhook"`
+}
+
+// PanelConfig controls browser-panel behavior. CookieSecure forces the Secure
+// attribute when TLS terminates in front of serve and r.TLS is nil.
+type PanelConfig struct {
+	CookieSecure bool `yaml:"cookie_secure"`
 }
 
 // RateLimitConfig controls the per-token token bucket. The defaults are 10

@@ -72,9 +72,6 @@ type overviewData struct {
 	Drift       driftResponse
 	DriftErr    string
 	DriftCount  int
-	PlanChanges int
-	PlanErr     string
-	PlanID      string
 	RecentAudit []store.AuditEntry
 	AuditErr    string
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"math"
 	"net/http"
 	"strconv"
@@ -13,8 +14,9 @@ import (
 type identityKey struct{}
 
 type identity struct {
-	Name  string
-	Scope string
+	Name      string
+	Scope     string
+	TokenHash string
 }
 
 func identityFrom(ctx context.Context) (identity, bool) {
@@ -43,7 +45,12 @@ func (s *Server) requireApply(next http.Handler) http.Handler {
 
 func (s *Server) requireScope(need string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id, ok := s.authenticate(r)
+		runtime := s.runtime.Load()
+		if runtime == nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		id, ok := s.authenticate(r, runtime.tokens)
 		if !ok {
 			// Missing, unknown, and expired tokens all look the same.
 			writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -53,8 +60,8 @@ func (s *Server) requireScope(need string, next http.Handler) http.Handler {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		if s.limiter != nil {
-			allowed, retry := s.limiter.allow(id.Name, s.now())
+		if runtime.limiter != nil {
+			allowed, retry := runtime.limiter.allow(id.Name, s.now())
 			if !allowed {
 				w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
 				writeError(w, http.StatusTooManyRequests, "rate limited")
@@ -65,7 +72,7 @@ func (s *Server) requireScope(need string, next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) authenticate(r *http.Request) (identity, bool) {
+func (s *Server) authenticate(r *http.Request, tokens []tokenRecord) (identity, bool) {
 	header := r.Header.Get("Authorization")
 	scheme, token, ok := strings.Cut(header, " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") {
@@ -75,16 +82,24 @@ func (s *Server) authenticate(r *http.Request) (identity, bool) {
 	if token == "" {
 		return identity{}, false
 	}
-	return s.findToken(token)
+	return s.findTokenIn(token, tokens)
 }
 
 // findToken verifies a plaintext bearer token. Login uses it after receiving a
 // token in a form, so the token is never placed in a URL or log.
 func (s *Server) findToken(token string) (identity, bool) {
+	runtime := s.runtime.Load()
+	if runtime == nil {
+		return identity{}, false
+	}
+	return s.findTokenIn(token, runtime.tokens)
+}
+
+func (s *Server) findTokenIn(token string, tokens []tokenRecord) (identity, bool) {
 	sum := sha256.Sum256([]byte(token))
 	var matched *tokenRecord
-	for i := range s.tokens {
-		candidate := &s.tokens[i]
+	for i := range tokens {
+		candidate := &tokens[i]
 		if subtle.ConstantTimeCompare(sum[:], candidate.Digest[:]) != 1 {
 			continue
 		}
@@ -96,5 +111,9 @@ func (s *Server) findToken(token string) (identity, bool) {
 	if matched == nil {
 		return identity{}, false
 	}
-	return identity{Name: matched.Name, Scope: matched.Scope}, true
+	return identity{
+		Name:      matched.Name,
+		Scope:     matched.Scope,
+		TokenHash: hex.EncodeToString(matched.Digest[:]),
+	}, true
 }

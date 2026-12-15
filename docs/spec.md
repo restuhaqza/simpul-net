@@ -264,6 +264,9 @@ rate_limit:
   requests_per_second: 10
   burst: 20
 
+panel:
+  cookie_secure: true            # also Secure behind a TLS terminator
+
 mtls:
   enabled: true
   cert_file: /etc/simpul/server.crt
@@ -299,7 +302,7 @@ A `read` token can never apply, even with a valid plan id and reason. The `expir
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `simpul_plan_total{device}` | counter | plans produced through the API |
+| `simpul_plan_total{device}` | counter | explicit `POST /v1/plan` requests; panel renders do not count |
 | `simpul_apply_total{device}` | counter | apply rows in the audit log for this device |
 | `simpul_drift_total{device}` | counter | drift checks through the API |
 | `simpul_repair_total{device}` | counter | `repaired` reconcile rows in the audit log |
@@ -313,9 +316,9 @@ Repair and apply counters come from the audit log, so a reconcile process sharin
 
 ### Token rotation and rate limits
 
-`simpul token-rotate --name dashboard --expires 720h --config simpul-serve.yaml` generates a new random token, replaces that token's digest and expiry in the serve config atomically, and prints the plaintext token once to stdout. The token is never written to the config or logged; only the existing digest name and scope are kept. Restart `serve` to load the new digest.
+`simpul token-rotate --name dashboard --expires 720h --config simpul-serve.yaml` generates a new random token, replaces that token's digest and expiry in the serve config atomically, and prints the plaintext token once to stdout. The token is never written to the config or logged; only the existing digest name and scope are kept. Send `SIGHUP` to the serve process to load the new digest without downtime. The reload reads the file, validates it, and atomically swaps the token set, rate limiter, and `panel.cookie_secure`. If the file is invalid, the old runtime stays active and the error is logged; the process does not exit. Other configuration changes require a restart.
 
-Rate limiting is a per-token bucket: `rate_limit.requests_per_second` defaults to 10 and `rate_limit.burst` to 20. Over-limit requests return `429` with `Retry-After`; a different token has its own bucket. Set `rate_limit.disabled: true` to turn limiting off. The bucket lives in memory and resets when `serve` restarts.
+Rate limiting is a per-token bucket: `rate_limit.requests_per_second` defaults to 10 and `rate_limit.burst` to 20. Over-limit requests return `429` with `Retry-After`; a different token has its own bucket. Set `rate_limit.disabled: true` to turn limiting off. The bucket lives in memory and resets when `serve` restarts or reloads its configuration.
 
 ### Routes
 
@@ -409,12 +412,12 @@ No API response contains a secret value. Intent responses carry `psk_ref` refere
 
 ### Control panel
 
-`simpul serve` also serves a server-rendered browser panel for the same intent, device, database, and driver as the API. It uses Go `html/template` with embedded CSS and htmx assets. There is no client framework, package manager, or build step. The Overview and Tunnels refresh controls use htmx, but every page has a complete server-rendered fallback and works without JavaScript.
+`simpul serve` also serves a server-rendered browser panel for the same intent, device, database, and driver as the API. It uses Go `html/template` with embedded CSS and htmx assets. There is no client framework, package manager, or build step. The Tunnels refresh control uses htmx, but every page has a complete server-rendered fallback and works without JavaScript.
 
 | Page | Route | Shows |
 | --- | --- | --- |
 | Login | `GET /login`, `POST /login` | one-time API token form |
-| Overview | `GET /` | readiness, loaded/managed tunnels, drift or no baseline, pending plan, managed tunnel list, recent audit |
+| Overview | `GET /` | readiness, loaded/managed tunnels, drift or no baseline, plan link, managed tunnel list, recent audit |
 | Tunnels | `GET /tunnels` | config-state and daemon-state columns, with `all`, `idle`, and `not-loaded` views |
 | Groups | `GET /groups` | resolved groups, selectors, owners, and members |
 | Plan | `GET /plan` | per-device diff, secret hash prefixes, prerequisites, reason, apply control |
@@ -424,7 +427,7 @@ No API response contains a secret value. Intent responses carry `psk_ref` refere
 
 The login form accepts a configured read or apply token. A read session can view every page but cannot apply: Plan shows the apply button disabled with the reason. An apply session sees the reason field and apply button on Plan. The button names the effect, for example `Apply 1 change to hq-fw`. The page script disables the button until a reason is entered; without JavaScript the button is usable, and the server still rejects an empty reason. When mTLS is enabled, the panel apply also requires a verified client certificate, matching `POST /v1/apply`.
 
-The browser session is a signed cookie named `simpul_panel_session`: HMAC-SHA256 with a key generated at `serve` startup, `HttpOnly`, `SameSite=Strict`, `Secure` on TLS, and an eight-hour lifetime. The signing key is in memory, so a serve restart signs everyone out. The login form carries a short-lived signed login CSRF cookie. Every session page embeds a per-session CSRF token; logout and apply reject a missing or wrong token with `403`. Unauthenticated page requests redirect to `/login` with `303`.
+The browser session is a signed cookie named `simpul_panel_session`: HMAC-SHA256 with a key generated at `serve` startup, `HttpOnly`, `SameSite=Strict`, `Secure` on TLS, and an eight-hour lifetime. The signed payload includes the token digest, so every request checks the session against the live token set; rotating, expiring, or removing the token revokes the session immediately. The signing key is in memory, so a serve restart signs everyone out. `panel.cookie_secure: true` also marks cookies Secure when TLS terminates before serve and `r.TLS` is nil. The login form carries a short-lived signed login CSRF cookie. Every session page embeds a per-session CSRF token; logout and apply reject a missing or wrong token with `403`. Unauthenticated page requests redirect to `/login` with `303`.
 
 The panel never renders a secret value or a full secret hash. Plan responses use the same 12-character hash prefixes as the JSON API and CLI; audit rows shorten plan ids. Error pages are generic for device and credential failures. Panel responses use `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
 
@@ -448,7 +451,7 @@ SQLite through `modernc.org/sqlite`, so the build stays free of CGO. Tables: `de
 
 `device_snapshots` appends one row per `observe`: device label, config path, time, the parsed config as JSON, the health report as JSON, and any health error. `applied_plans` keeps one row per device, replaced by the next successful apply: plan id, time, config path, the desired config as JSON, and the secret-value fingerprint as JSON. Both configs contain secret references, never values, and the fingerprint holds only SHA-256 hashes.
 
-Snapshot retention runs on every `observe` and on demand through `simpul prune`. Per device it keeps the newest `--keep` rows (default 100) and deletes rows older than `--max-age` (default 720h); zero disables that limit, and both zero deletes nothing. Audit retention runs through `prune --audit-max-age` (default 180 days). It never deletes a row whose plan id is still the applied-plan baseline. `applied_plans` is the drift baseline, not history, and survives every prune; the tests assert that explicitly.
+Snapshot retention runs on every `observe` and on demand through `simpul prune`. Per device it keeps the newest `--keep` rows (default 100) and deletes rows older than `--max-age` (default 720h); zero disables that limit, and both zero deletes nothing. Audit retention runs through `prune --audit-max-age` (default 180 days). It never deletes a row whose plan id is still the applied-plan baseline. `audit_log.plan_id` is `NOT NULL DEFAULT ''` in the current schema; the prune query also treats a legacy NULL as empty, because `NULL NOT IN (...)` would otherwise never match. `applied_plans` is the drift baseline, not history, and survives every prune; the tests assert that explicitly.
 
 ## Phases
 
@@ -470,7 +473,7 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - A secret whose value changes in the environment, with an unchanged intent, produces a plan diff only while a baseline exists from a prior apply. The value itself is never stored; only its SHA-256 hash is kept for comparison.
 - Snapshot retention is per device. Audit retention is global to the database and defaults to 180 days, except rows whose plan id is still the applied-plan baseline. `applied_plans` itself is never pruned.
 - `Health` needs read access to charon's vici socket (`--vici-socket`, default `/run/charon.vici`). A container or non-root user without access reports `daemon: unavailable`; drift and reconcile then exit non-zero, and reconcile never repairs without health.
-- One `serve` process serves one intent and one device. Token rotation is a CLI operation followed by a serve restart; there is no HTTP rotation endpoint. Rate limit buckets are in-memory and reset on restart. Applying needs the same credential environment variables as the CLI, because the driver resolves secret references at apply time.
+- One `serve` process serves one intent and one device. Token rotation is a CLI operation followed by `SIGHUP` (or a restart); there is no HTTP rotation endpoint. Rate limit buckets are in-memory and reset on restart or configuration reload. Applying needs the same credential environment variables as the CLI, because the driver resolves secret references at apply time.
 - Issued API plan ids live in memory for 15 minutes. A restart invalidates them, and an apply after a restart gets `404`, even for a plan that was valid before. The API plan id binds desired and observed state; the applied-plan baseline stores that API id.
 - The GitHub webhook needs `git` and a local repository checkout at `webhook.repo`; it reads `intent_in_repo` at the PR head commit but never checks out the tree. It only accepts the listed pull_request actions and cannot apply.
 - mTLS gates both apply routes, JSON and panel; read routes still rely on bearer tokens. When mTLS is disabled both apply routes are token-only and startup says so. The panel has no user accounts or role administration: a configured token determines the session scope. Session keys are in memory, so a serve restart signs everyone out. The panel edits no intent or device fields; it only reviews and applies the rendered plan.

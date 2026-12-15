@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/restuhaqza/simpul-net/internal/driver"
-	"github.com/restuhaqza/simpul-net/internal/metrics"
 )
 
 type panelErrorData struct {
@@ -35,35 +34,23 @@ func (s *Server) handlePanelOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	readiness, readyStatus := s.readiness(r.Context())
 	health, healthErr := s.device.Health(r.Context(), s.target())
+	readiness, readyStatus := s.readinessWith(r.Context(), health, healthErr)
 	loaded := 0
 	for _, connection := range health.Connections {
 		if connection.Loaded {
 			loaded++
 		}
 	}
-	drift, driftMessage, _ := s.driftSnapshot(r.Context())
+	drift, driftMessage, _ := s.driftSnapshotWith(r.Context(), &health, healthErr)
 
 	state, problems, stateErr := s.loadDesired()
 	var configErr string
-	var pending int
-	var pendingID, pendingErr string
 	switch {
 	case stateErr != nil:
 		configErr = "could not read the intent"
-		pendingErr = configErr
 	case len(problems) > 0:
 		configErr = strings.Join(problems, "; ")
-		pendingErr = configErr
-	default:
-		diff, planErr := s.device.Plan(r.Context(), s.target(), state.Config)
-		if planErr != nil {
-			pendingErr = "could not plan against the device"
-		} else {
-			pending = len(diff.Changes)
-			pendingID = planToken(diff)
-		}
 	}
 	audit, auditErr := s.store.RecentAudit(r.Context(), 4)
 
@@ -78,9 +65,6 @@ func (s *Server) handlePanelOverview(w http.ResponseWriter, r *http.Request) {
 		Total:       len(state.Config.Connections),
 		Drift:       drift,
 		DriftErr:    driftMessage,
-		PlanChanges: pending,
-		PlanErr:     pendingErr,
-		PlanID:      pendingID,
 		Device:      s.cfg.Device,
 		RecentAudit: audit,
 		AuditErr:    errorString(auditErr),
@@ -248,7 +232,6 @@ func (s *Server) renderPlanPage(w http.ResponseWriter, r *http.Request, session 
 		}
 		token := planToken(diff)
 		s.plans.remember(token)
-		s.metrics.Inc(metrics.PlanTotal, s.cfg.Device)
 		data.Plan = renderPlan(s.cfg.Device, diff, token)
 	}
 

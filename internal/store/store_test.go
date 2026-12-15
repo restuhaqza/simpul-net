@@ -58,6 +58,39 @@ func TestOpenMigratesSchema(t *testing.T) {
 	}
 }
 
+func TestAuditPlanIDIsNotNull(t *testing.T) {
+	s := openTestStore(t)
+	rows, err := s.DB().Query(`PRAGMA table_info(audit_log)`)
+	if err != nil {
+		t.Fatalf("table info: %v", err)
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		var (
+			cid, notNull, primaryKey int
+			name, kind               string
+			defaultValue             any
+		)
+		if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &primaryKey); err != nil {
+			t.Fatalf("scan table info: %v", err)
+		}
+		if name != "plan_id" {
+			continue
+		}
+		found = true
+		if notNull != 1 {
+			t.Fatalf("audit_log.plan_id notnull = %d, want 1", notNull)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate table info: %v", err)
+	}
+	if !found {
+		t.Fatal("audit_log has no plan_id column")
+	}
+}
+
 func TestOpenIsIdempotentAndEnforcesForeignKeys(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "simpul.db")

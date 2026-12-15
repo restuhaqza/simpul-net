@@ -1,16 +1,21 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/restuhaqza/simpul-net/internal/driver"
 	"github.com/restuhaqza/simpul-net/internal/store"
 )
 
@@ -468,5 +473,139 @@ func TestPanelAuditShowsStoredRowsAndEscapesThem(t *testing.T) {
 	}
 	if strings.Contains(body, reason) {
 		t.Fatal("audit reason was rendered without HTML escaping")
+	}
+}
+
+type panelPlanCounter struct {
+	driver.Driver
+	plans int
+}
+
+func (d *panelPlanCounter) Plan(ctx context.Context, device driver.Device, want driver.Desired) (driver.Diff, error) {
+	d.plans++
+	return d.Driver.Plan(ctx, device, want)
+}
+
+func TestReloadConfigSwapsTokensAndRevokesPanelSession(t *testing.T) {
+	a := newTestAPI(t)
+	cookies := loginPanel(t, a, "read-token")
+	if page := a.panelRequest(http.MethodGet, "/", cookies, nil); page.Code != http.StatusOK {
+		t.Fatalf("signed-in overview = %d", page.Code)
+	}
+
+	cfg := a.config
+	cfg.Tokens = []Token{{Name: "dashboard", Scope: ScopeRead, Hash: HashToken("new-read-token")}}
+	cfg.RateLimit = RateLimitConfig{RequestsPerSecond: 1, Burst: 1}
+	cfg.Panel = PanelConfig{CookieSecure: true}
+	path := filepath.Join(t.TempDir(), "serve.yaml")
+	if err := WriteConfig(path, cfg); err != nil {
+		t.Fatalf("WriteConfig: %v", err)
+	}
+	var logger bytes.Buffer
+	a.server.logger = log.New(&logger, "", 0)
+	if err := a.server.ReloadConfig(path); err != nil {
+		t.Fatalf("ReloadConfig: %v", err)
+	}
+	if strings.Contains(logger.String(), "read-token") || strings.Contains(logger.String(), "new-read-token") {
+		t.Fatalf("reload log leaked a token: %s", logger.String())
+	}
+
+	// The old token is rejected immediately and the new token works on the
+	// same process.
+	if recorder := a.request(t, http.MethodGet, "/v1/intent", "read-token", nil); recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("old token after reload = %d, want 401", recorder.Code)
+	}
+	if recorder := a.request(t, http.MethodGet, "/v1/intent", "new-read-token", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("new token after reload = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+
+	runtime := a.server.runtime.Load()
+	if runtime == nil || runtime.limiter == nil || runtime.limiter.rps != 1 || runtime.limiter.burst != 1 {
+		t.Fatalf("reloaded rate limiter = %+v", runtime)
+	}
+	if !runtime.cookieSecure {
+		t.Fatal("reloaded panel.cookie_secure was not applied")
+	}
+
+	// A browser session bound to the old digest is no longer valid.
+	if page := a.panelRequest(http.MethodGet, "/", cookies, nil); page.Code != http.StatusSeeOther {
+		t.Fatalf("old panel session after reload = %d, want 303", page.Code)
+	}
+	newCookies := loginPanel(t, a, "new-read-token")
+	if page := a.panelRequest(http.MethodGet, "/", newCookies, nil); page.Code != http.StatusOK {
+		t.Fatalf("new panel session after reload = %d, want 200", page.Code)
+	}
+}
+
+func TestReloadConfigKeepsOldTokensOnInvalidFile(t *testing.T) {
+	a := newTestAPI(t)
+	var logger bytes.Buffer
+	a.server.logger = log.New(&logger, "", 0)
+	path := filepath.Join(t.TempDir(), "serve.yaml")
+	if err := os.WriteFile(path, []byte("tokens: [\n"), 0o600); err != nil {
+		t.Fatalf("write invalid config: %v", err)
+	}
+	if err := a.server.ReloadConfig(path); err == nil {
+		t.Fatal("invalid config reload should return an error")
+	}
+	if recorder := a.request(t, http.MethodGet, "/v1/intent", "read-token", nil); recorder.Code != http.StatusOK {
+		t.Fatalf("old token after invalid reload = %d, want 200", recorder.Code)
+	}
+	if !strings.Contains(logger.String(), "failed; keeping previous configuration") {
+		t.Fatalf("invalid reload was not logged: %s", logger.String())
+	}
+}
+
+func TestPanelCookieSecureConfig(t *testing.T) {
+	cfg := Config{
+		Intent: testIntent,
+		Device: "hq-fw",
+		DB:     filepath.Join(t.TempDir(), "simpul.db"),
+		Tokens: []Token{{Name: "dashboard", Scope: ScopeRead, Hash: HashToken("read-token")}},
+		Panel:  PanelConfig{CookieSecure: true},
+	}
+	server, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { server.Close() })
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/login", nil)
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET /login = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	for _, cookie := range recorder.Result().Cookies() {
+		if cookie.Name == panelLoginCSRFCookie && !cookie.Secure {
+			t.Fatal("panel.cookie_secure must mark the login CSRF cookie Secure")
+		}
+	}
+}
+
+func TestPanelRendersDoNotCountPlansOrPreviewOverview(t *testing.T) {
+	a := newTestAPI(t)
+	counter := &panelPlanCounter{Driver: a.fake}
+	a.server.device = counter
+	cookies := loginPanel(t, a, "read-token")
+
+	if page := a.panelRequest(http.MethodGet, "/", cookies, nil); page.Code != http.StatusOK {
+		t.Fatalf("overview = %d: %s", page.Code, page.Body.String())
+	}
+	if counter.plans != 0 {
+		t.Fatalf("overview called Plan %d times, want 0", counter.plans)
+	}
+	if page := a.panelRequest(http.MethodGet, "/plan", cookies, nil); page.Code != http.StatusOK {
+		t.Fatalf("plan page = %d: %s", page.Code, page.Body.String())
+	}
+	if counter.plans != 1 {
+		t.Fatalf("plan page called Plan %d times, want 1", counter.plans)
+	}
+
+	metrics := a.request(t, http.MethodGet, "/metrics", "read-token", nil)
+	if metrics.Code != http.StatusOK {
+		t.Fatalf("metrics = %d: %s", metrics.Code, metrics.Body.String())
+	}
+	if strings.Contains(metrics.Body.String(), `simpul_plan_total{`) {
+		t.Fatalf("panel renders incremented the plan counter:\n%s", metrics.Body.String())
 	}
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -187,6 +188,87 @@ func TestPruneSnapshotsRejectsNegativeLimits(t *testing.T) {
 	}
 	if removed != 0 || countSnapshots(t, s, "hq-fw") != 1 {
 		t.Fatalf("disabled policy removed %d snapshots", removed)
+	}
+}
+
+func TestPruneAuditHandlesLegacyNullPlanID(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Simulate a database created before plan_id gained NOT NULL. Open sees
+	// schema version 2 and applies the later tables, leaving this legacy
+	// audit_log column nullable so the NULL branch can be exercised.
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	if _, err := legacy.ExecContext(ctx, `CREATE TABLE audit_log (
+		id INTEGER PRIMARY KEY,
+		at TEXT NOT NULL,
+		actor TEXT NOT NULL DEFAULT '',
+		action TEXT NOT NULL,
+		object TEXT NOT NULL DEFAULT '',
+		detail TEXT NOT NULL DEFAULT '',
+		plan_id TEXT,
+		reason TEXT NOT NULL DEFAULT '',
+		summary TEXT NOT NULL DEFAULT '',
+		result TEXT NOT NULL DEFAULT ''
+	)`); err != nil {
+		legacy.Close()
+		t.Fatalf("create legacy audit_log: %v", err)
+	}
+	if _, err := legacy.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
+		legacy.Close()
+		t.Fatalf("set legacy schema version: %v", err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("Open legacy db: %v", err)
+	}
+	defer s.Close()
+
+	if err := s.RecordAppliedPlan(ctx, AppliedPlan{
+		Device: "hq-fw", PlanID: "baseline-plan", At: time.Now().Add(-48 * time.Hour),
+		Config: driver.Config{Connections: []driver.Connection{{Name: "hq-branch"}}},
+	}); err != nil {
+		t.Fatalf("RecordAppliedPlan: %v", err)
+	}
+	old := time.Now().Add(-48 * time.Hour).UTC().Format(time.RFC3339)
+	recent := time.Now().UTC().Format(time.RFC3339)
+	for _, row := range []struct {
+		at     string
+		planID any
+		reason string
+	}{
+		{old, nil, "legacy null plan"},
+		{old, "", "legacy empty plan"},
+		{old, "other-plan", "legacy other plan"},
+		{recent, "recent-plan", "recent plan"},
+	} {
+		if _, err := s.DB().ExecContext(ctx,
+			`INSERT INTO audit_log (at, action, plan_id, reason) VALUES (?, 'apply', ?, ?)`,
+			row.at, row.planID, row.reason); err != nil {
+			t.Fatalf("insert legacy row: %v", err)
+		}
+	}
+
+	removed, err := s.PruneAudit(ctx, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("PruneAudit: %v", err)
+	}
+	if removed != 3 {
+		t.Fatalf("removed = %d, want 3", removed)
+	}
+	var reason string
+	if err := s.DB().QueryRowContext(ctx, `SELECT reason FROM audit_log`).Scan(&reason); err != nil {
+		t.Fatalf("read remaining audit row: %v", err)
+	}
+	if reason != "recent plan" {
+		t.Fatalf("remaining audit row = %q, want recent plan", reason)
 	}
 }
 
