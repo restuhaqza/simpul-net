@@ -114,6 +114,28 @@ go test ./internal/driver/strongswan -run Integration -v
 
 This variant loads strongSwan's userland `kernel-libipsec` plugin, so ESP encryption happens in user space and the peers need a TUN device. It exists only to run the test on an ESP-less host; it is not the production configuration and it is not the default test image.
 
+## End-to-end acceptance script
+
+`scripts/e2e.sh` is the rerunnable acceptance matrix. It builds the real `simpul` binary in a temporary directory, starts the same two-peer strongSwan image on its own Docker network, and drives the CLI and a real `simpul serve` process. It prints one PASS/FAIL line per behavior and exits non-zero if any executed check fails. It is manual, not a CI job, because it needs Docker with `NET_ADMIN` and kernel ESP support.
+
+The matrix covers:
+
+| Area | Checks |
+| --- | --- |
+| CLI | valid and invalid `validate` exit codes, `plan`, first `apply`, no-op second apply, `observe`, `prune`, and `token-rotate` |
+| Driver and drift | SA reaches `ESTABLISHED` with an `INSTALLED` CHILD_SA after ping; out-of-band unload; edited and deleted managed file; idle trap is clean |
+| Reconcile | default report-only, automatic repair of an empty daemon, pre/post audit row, post-repair ping, file drift, deleted file, one missing connection, an extra loaded connection, no baseline, and unavailable vici |
+| API | read and apply scopes, identical 401 bodies, 403 for a read-token apply, 400 without a reason, 404 unknown plan, 409 stale plan, drift, group members, webhook signatures, metrics, and readiness |
+| Retention | snapshot `--keep`, max age, negative values, 180-day audit prune, and survival of `applied_plans` |
+| SIGHUP | token rotation in the same PID, revocation of the old panel session, and invalid configuration keeping the old runtime alive |
+| Panel | read and apply logins, all five pages against real data, read-only apply rejection, CSRF rejection, and an apply audited under the token name |
+
+The two tunnels use distinct IKE endpoints so the unmanaged mirror can match the correct connection; sharing endpoints makes strongSwan select the wrong connection and leaves the CHILD_SA uninstalled. Fixtures loaded to simulate one missing or one extra connection use a separate managed path and database, so the tested baseline file is never rewritten by the fixture.
+
+The script starts its own network, containers, database, and temporary directory, and removes them on exit. `SIMPUL_E2E_KEEP=1` keeps the artifacts and peer containers for diagnosis.
+
+`/readyz` is proven both `200` and `503` on vici failure. The store-failure probe is best effort: the script removes and chmods the SQLite file behind a live server, but `modernc.org/sqlite` implements `Ping` as `SELECT 1` on the already-open handle, so an external file change may not fail it. When that happens the script prints `SKIP` with that reason instead of claiming a `503` it did not observe. The store-failure branch remains unit-testable inside the process; the external E2E cannot force it without an in-process hook. The panel is checked through real HTTP cookies and forms, not a browser accessibility or visual matrix.
+
 ## CLI
 
 ```
@@ -480,3 +502,4 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - Metrics are process-local except the apply and repair counters, which are reconstructed from the audit log at scrape time. CLI plan and drift operations are not part of the API process's counters, and apply duration covers API applies only.
 - CI runs only hermetic checks and never the Docker integration test. Branch protection and the required status check are repository settings that the account owner must configure manually; see the README.
 - The Docker integration peers use strongSwan's kernel-netlink backend, so the host kernel must support ESP (`esp4` loaded or built in). The test no longer needs `/dev/net/tun`.
+- The E2E script cannot force the store readiness check to fail by removing or chmodding the SQLite file behind a live process, because `Ping` runs `SELECT 1` on the open handle. It reports a skip for that one probe; the vici `503` path is still exercised. The store failure branch would need an in-process test or a deliberate failpoint. The script uses HTTP cookies and forms for the panel, not a browser accessibility or visual matrix.

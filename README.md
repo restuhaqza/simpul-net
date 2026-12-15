@@ -46,6 +46,10 @@ go test ./internal/driver/strongswan -run Integration -v
 
 That variant runs strongSwan's userland `kernel-libipsec` backend, which encrypts packets in user space and needs a TUN device. Use it only to run the test on an ESP-less host; the production configuration and the default test image use kernel ESP.
 
+For a rerunnable end-to-end matrix, run `scripts/e2e.sh`. It builds the real binary, starts two strongSwan peers in Docker, runs the CLI and a real `simpul serve`, and prints a PASS/FAIL row for CLI commands, drift, every reconcile repair class, API auth and conflict responses, the panel, SIGHUP, and snapshot/audit retention. It exits non-zero if any executed check fails. The store-readiness probe is skipped when the host cannot make an open SQLite handle fail externally; vici-readiness failure is exercised.
+
+The script needs Docker with `NET_ADMIN` and a host kernel with ESP support. It does not need `/dev/net/tun`, and it is not part of CI. It creates its own network, containers, database, and temporary directory, then removes them; set `SIMPUL_E2E_KEEP=1` to keep the artifacts. See [docs/spec.md](docs/spec.md#end-to-end-acceptance-script) for the covered matrix and current limits.
+
 ## Commands
 
 ```sh
@@ -55,7 +59,7 @@ simpul apply testdata/intent.yaml --reason "..." --config ./swanctl.conf
 simpul observe --config ./swanctl.conf                   # read the device, print health, snapshot it
 simpul drift --config ./swanctl.conf                     # compare with the last applied plan
 simpul reconcile --once --apply --config ./swanctl.conf  # observe/drift, repair only a lost daemon state
-simpul prune --keep 50 --max-age 720h --audit-max-age 180d  # delete old snapshots and audit rows
+simpul prune --keep 50 --max-age 720h --audit-max-age 4320h  # delete old snapshots and audit rows
 simpul serve --config simpul-serve.yaml                  # serve the HTTP API
 simpul token-rotate --name dashboard --expires 720h      # rotate a serve token; print it once
 simpul version
@@ -223,6 +227,7 @@ internal/api                 HTTP API, token scopes, mTLS, GitHub webhook, HTML 
 internal/audit               audit event types (TODO)
 testdata                     intent examples, render goldens, resolution golden
 internal/driver/strongswan/testdata/docker  strongSwan image and intents for the opt-in test
+scripts/e2e.sh                rerunnable Docker and real-process acceptance matrix
 docs/spec.md                 specification summary
 ```
 
