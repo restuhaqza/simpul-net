@@ -1,10 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -174,5 +176,224 @@ func TestWebOverviewJSONShape(t *testing.T) {
 		if _, ok := raw[key]; !ok {
 			t.Fatalf("overview JSON missing %q: %s", key, recorder.Body.String())
 		}
+	}
+}
+
+func (a testAPI) webJSON(method, path string, cookies []*http.Cookie, csrf string, body any) *httptest.ResponseRecorder {
+	var requestBody *bytes.Reader
+	if body == nil {
+		requestBody = bytes.NewReader(nil)
+	} else {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			panic(err)
+		}
+		requestBody = bytes.NewReader(encoded)
+	}
+	request := httptest.NewRequest(method, path, requestBody)
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	if csrf != "" {
+		request.Header.Set(panelCSRFHeader, csrf)
+	}
+	for _, cookie := range cookies {
+		request.AddCookie(cookie)
+	}
+	recorder := httptest.NewRecorder()
+	a.server.Handler().ServeHTTP(recorder, request)
+	return recorder
+}
+
+func TestWebScreensUseLiveData(t *testing.T) {
+	a := newTestAPI(t)
+	if _, err := a.server.store.RecordAudit(context.Background(), store.AuditRecord{
+		Actor: "ops@example.com", Action: "apply", PlanID: "0123456789abcdef",
+		Summary: "add connection hq-branch", Reason: "ticket OPS-42", Result: "applied",
+	}); err != nil {
+		t.Fatalf("seed audit: %v", err)
+	}
+	cookies := loginPanel(t, a, "read-token")
+
+	tunnels := a.panelRequest(http.MethodGet, "/v1/tunnels", cookies, nil)
+	if tunnels.Code != http.StatusOK {
+		t.Fatalf("GET /v1/tunnels = %d: %s", tunnels.Code, tunnels.Body.String())
+	}
+	var tunnelData webTunnelsResponse
+	decode(t, tunnels, &tunnelData)
+	if tunnelData.Device != "hq-fw" || len(tunnelData.Rows) != 2 || tunnelData.Rows[0].Name == "" {
+		t.Fatalf("tunnels = %+v", tunnelData)
+	}
+
+	groups := a.panelRequest(http.MethodGet, "/v1/groups", cookies, nil)
+	if groups.Code != http.StatusOK {
+		t.Fatalf("GET /v1/groups = %d: %s", groups.Code, groups.Body.String())
+	}
+	var groupData webGroupsResponse
+	decode(t, groups, &groupData)
+	if len(groupData.Groups) == 0 || groupData.Groups[0].Members == nil {
+		t.Fatalf("groups = %+v", groupData)
+	}
+
+	plan := a.panelRequest(http.MethodGet, "/v1/plan", cookies, nil)
+	if plan.Code != http.StatusOK {
+		t.Fatalf("GET /v1/plan = %d: %s", plan.Code, plan.Body.String())
+	}
+	var planData webPlanResponse
+	decode(t, plan, &planData)
+	if planData.Plan.PlanID == "" || len(planData.Plan.Changes) == 0 || planData.ApplyAllowed {
+		t.Fatalf("read-only plan = %+v", planData)
+	}
+	if !strings.Contains(planData.ApplyBlockedReason, "read-only") {
+		t.Fatalf("read-only reason = %q", planData.ApplyBlockedReason)
+	}
+
+	audit := a.panelRequest(http.MethodGet, "/v1/audit", cookies, nil)
+	if audit.Code != http.StatusOK {
+		t.Fatalf("GET /v1/audit = %d: %s", audit.Code, audit.Body.String())
+	}
+	var auditData webAuditResponse
+	decode(t, audit, &auditData)
+	if len(auditData.Rows) != 1 || auditData.Rows[0].Actor != "ops@example.com" {
+		t.Fatalf("audit = %+v", auditData)
+	}
+}
+
+func TestWebApplyUsesSessionCSRFAndPlanID(t *testing.T) {
+	a := newTestAPI(t)
+	readCookies := loginPanel(t, a, "read-token")
+	readSession := sessionFor(t, a, readCookies)
+	plan := a.panelRequest(http.MethodGet, "/v1/plan", readCookies, nil)
+	var planData webPlanResponse
+	decode(t, plan, &planData)
+	readApply := a.webJSON(http.MethodPost, "/v1/apply", readCookies, readSession.CSRF, applyRequest{
+		PlanID: planData.Plan.PlanID, Reason: "read-only attempt",
+	})
+	if readApply.Code != http.StatusForbidden {
+		t.Fatalf("read-only apply = %d, want 403: %s", readApply.Code, readApply.Body.String())
+	}
+
+	applyCookies := loginPanel(t, a, "apply-token")
+	applySession := sessionFor(t, a, applyCookies)
+	plan = a.panelRequest(http.MethodGet, "/v1/plan", applyCookies, nil)
+	decode(t, plan, &planData)
+	if !planData.ApplyAllowed || planData.Plan.PlanID == "" {
+		t.Fatalf("apply plan = %+v", planData)
+	}
+
+	missingCSRF := a.webJSON(http.MethodPost, "/v1/apply", applyCookies, "", applyRequest{
+		PlanID: planData.Plan.PlanID, Reason: "missing csrf",
+	})
+	if missingCSRF.Code != http.StatusForbidden {
+		t.Fatalf("apply without CSRF = %d, want 403", missingCSRF.Code)
+	}
+	badCSRF := a.webJSON(http.MethodPost, "/v1/apply", applyCookies, "wrong", applyRequest{
+		PlanID: planData.Plan.PlanID, Reason: "bad csrf",
+	})
+	if badCSRF.Code != http.StatusForbidden {
+		t.Fatalf("apply with bad CSRF = %d, want 403", badCSRF.Code)
+	}
+
+	a.server.cfg.MTLS.Enabled = true
+	noCertificate := a.webJSON(http.MethodPost, "/v1/apply", applyCookies, applySession.CSRF, applyRequest{
+		PlanID: planData.Plan.PlanID, Reason: "mTLS",
+	})
+	if noCertificate.Code != http.StatusForbidden || !strings.Contains(noCertificate.Body.String(), "client certificate") {
+		t.Fatalf("apply without certificate = %d: %s", noCertificate.Code, noCertificate.Body.String())
+	}
+	a.server.cfg.MTLS.Enabled = false
+
+	applied := a.webJSON(http.MethodPost, "/v1/apply", applyCookies, applySession.CSRF, applyRequest{
+		PlanID: planData.Plan.PlanID, Reason: "ticket OPS-42",
+	})
+	if applied.Code != http.StatusOK {
+		t.Fatalf("session apply = %d: %s", applied.Code, applied.Body.String())
+	}
+	var result applyResponse
+	decode(t, applied, &result)
+	if result.Result != "applied" || result.PlanID != planData.Plan.PlanID {
+		t.Fatalf("apply result = %+v", result)
+	}
+	var actor, reason, auditResult string
+	if err := a.server.store.DB().QueryRow(`SELECT actor, reason, result FROM audit_log ORDER BY id DESC LIMIT 1`).
+		Scan(&actor, &reason, &auditResult); err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	if actor != "ci-apply" || reason != "ticket OPS-42" || auditResult != "applied" {
+		t.Fatalf("audit = actor %q reason %q result %q", actor, reason, auditResult)
+	}
+	if applied := a.fake.Applied(); len(applied) != 1 {
+		t.Fatalf("session apply wrote %d diffs, want 1", len(applied))
+	}
+
+	fresh := a.panelRequest(http.MethodGet, "/v1/plan", applyCookies, nil)
+	decode(t, fresh, &planData)
+	if planData.ApplyAllowed || len(planData.Plan.Changes) != 0 {
+		t.Fatalf("plan after apply = %+v", planData)
+	}
+}
+
+type overviewPlanCounter struct {
+	driver.Driver
+	plans int
+}
+
+func (d *overviewPlanCounter) Plan(ctx context.Context, device driver.Device, want driver.Desired) (driver.Diff, error) {
+	d.plans++
+	return d.Driver.Plan(ctx, device, want)
+}
+
+func TestWebOverviewCachesPendingPlan(t *testing.T) {
+	a := newTestAPI(t)
+	counter := &overviewPlanCounter{Driver: a.fake}
+	a.server.device = counter
+	cookies := loginPanel(t, a, "read-token")
+
+	if recorder := a.panelRequest(http.MethodGet, "/v1/overview", cookies, nil); recorder.Code != http.StatusOK {
+		t.Fatalf("first overview = %d", recorder.Code)
+	}
+	if counter.plans != 1 {
+		t.Fatalf("first overview planned %d times, want 1", counter.plans)
+	}
+	if recorder := a.panelRequest(http.MethodGet, "/v1/overview", cookies, nil); recorder.Code != http.StatusOK {
+		t.Fatalf("second overview = %d", recorder.Code)
+	}
+	if counter.plans != 1 {
+		t.Fatalf("cached overview planned %d times, want 1", counter.plans)
+	}
+	if recorder := a.panelRequest(http.MethodGet, "/v1/overview?refresh=1", cookies, nil); recorder.Code != http.StatusOK {
+		t.Fatalf("refresh overview = %d", recorder.Code)
+	}
+	if counter.plans != 2 {
+		t.Fatalf("refresh overview planned %d times, want 2", counter.plans)
+	}
+	if recorder := a.panelRequest(http.MethodGet, "/v1/plan", cookies, nil); recorder.Code != http.StatusOK {
+		t.Fatalf("plan screen = %d", recorder.Code)
+	}
+	if counter.plans != 3 {
+		t.Fatalf("plan screen planned %d times, want 3", counter.plans)
+	}
+}
+
+func TestWebEndpointsRequireSessionForEveryScreen(t *testing.T) {
+	a := newTestAPI(t)
+	for _, path := range []string{"/v1/tunnels", "/v1/groups", "/v1/plan", "/v1/audit"} {
+		recorder := a.panelRequest(http.MethodGet, path, nil, nil)
+		if recorder.Code != http.StatusUnauthorized {
+			t.Fatalf("GET %s without session = %d, want 401", path, recorder.Code)
+		}
+	}
+}
+
+func TestTemplatePanelRoutesAreRetired(t *testing.T) {
+	a := newTestAPI(t)
+	for _, path := range []string{"/tunnels", "/groups", "/plan", "/audit", "/static/panel.css"} {
+		recorder := a.panelRequest(http.MethodGet, path, nil, nil)
+		if recorder.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", path, recorder.Code)
+		}
+	}
+	if recorder := a.panelRequest(http.MethodPost, "/apply", nil, nil); recorder.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /apply = %d, want 405", recorder.Code)
 	}
 }

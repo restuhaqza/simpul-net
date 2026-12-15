@@ -84,6 +84,65 @@ export interface Overview {
   plan_error?: string
 }
 
+export interface TunnelsResponse {
+  device: string
+  rows: Tunnel[]
+  health_error?: string
+  intent_error?: string
+}
+
+export interface Prefix {
+  name: string
+  cidr: string
+  site: string
+  tags?: string[]
+}
+
+export interface Group {
+  name: string
+  owner: string
+  selector: string
+  description?: string
+  members: Prefix[]
+}
+
+export interface GroupsResponse {
+  groups: Group[]
+  error?: string
+}
+
+export interface AuditEntry {
+  id: number
+  at: string
+  actor: string
+  action: string
+  object: string
+  plan_id: string
+  summary: string
+  reason: string
+  result: string
+}
+
+export interface AuditResponse {
+  rows: AuditEntry[]
+}
+
+export interface WebPlan {
+  device: string
+  plan: Plan
+  problems?: string[]
+  error?: string
+  apply_allowed: boolean
+  apply_blocked_reason?: string
+}
+
+export interface ApplyResult {
+  plan_id: string
+  result: 'applied' | 'noop'
+  summary: string
+  audit_id: number
+}
+
 export class ApiError extends Error {
   readonly status: number
 
@@ -94,21 +153,56 @@ export class ApiError extends Error {
   }
 }
 
-async function getJSON<T>(path: string): Promise<T> {
+async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
+    ...init,
     credentials: 'same-origin',
-    headers: { Accept: 'application/json' },
+    headers: { Accept: 'application/json', ...(init?.headers ?? {}) },
   })
   if (!response.ok) {
-    throw new ApiError(response.status, `request failed with ${response.status}`)
+    let message = `request failed with ${response.status}`
+    try {
+      const payload = (await response.json()) as { error?: string }
+      if (payload.error) message = payload.error
+    } catch {
+      // Keep the status message when the body is not JSON.
+    }
+    throw new ApiError(response.status, message)
   }
   return (await response.json()) as T
 }
 
 export function getSession(): Promise<Session> {
-  return getJSON<Session>('/v1/session')
+  return requestJSON<Session>('/v1/session')
 }
 
-export function getOverview(): Promise<Overview> {
-  return getJSON<Overview>('/v1/overview')
+export function getOverview(refresh = false): Promise<Overview> {
+  return requestJSON<Overview>(refresh ? '/v1/overview?refresh=1' : '/v1/overview')
+}
+
+export function getTunnels(): Promise<TunnelsResponse> {
+  return requestJSON<TunnelsResponse>('/v1/tunnels')
+}
+
+export function getGroups(): Promise<GroupsResponse> {
+  return requestJSON<GroupsResponse>('/v1/groups')
+}
+
+export function getPlan(): Promise<WebPlan> {
+  return requestJSON<WebPlan>('/v1/plan')
+}
+
+export function getAudit(): Promise<AuditResponse> {
+  return requestJSON<AuditResponse>('/v1/audit')
+}
+
+export function applyPlan(planID: string, reason: string, csrf: string): Promise<ApplyResult> {
+  return requestJSON<ApplyResult>('/v1/apply', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CSRF-Token': csrf,
+    },
+    body: JSON.stringify({ plan_id: planID, reason }),
+  })
 }

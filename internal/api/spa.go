@@ -16,6 +16,14 @@ import (
 // routes can be added without changing the server. A checkout that has not run
 // npm yet contains only the committed placeholder, so the handler says how to
 // build the panel instead of returning a misleading blank page.
+func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	http.Redirect(w, r, "/app/", http.StatusSeeOther)
+}
+
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	dist, err := fs.Sub(web.Dist, "dist")
 	if err != nil {
