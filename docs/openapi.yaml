@@ -515,7 +515,7 @@ components:
       type: apiKey
       in: cookie
       name: simpul_panel_session
-      description: Signed HttpOnly browser session created by POST /login.
+      description: Signed HttpOnly browser session created by POST /login. The session is bound to the current token digest; rotating or removing that token revokes it. Secure on TLS, or when panel.cookie_secure is true behind a TLS terminator.
     mutualTLS:
       type: mutualTLS
       description: |

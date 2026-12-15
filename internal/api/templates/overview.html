@@ -7,7 +7,7 @@
   </div>
 </section>
 
-<div id="live" hx-get="/" hx-trigger="every 20s" hx-select="#live" hx-target="#live" hx-swap="outerHTML">
+<div>
   <div class="overview-layout">
     <section class="overview-summary" aria-label="Summary">
       <article class="card">
@@ -56,17 +56,8 @@
 
       <article class="card">
         <h2>Pending plan</h2>
-        {{if .PlanErr}}
-        <p class="metric bad"><span aria-hidden="true">!</span> unavailable</p>
-        <p class="muted">{{.PlanErr}}</p>
-        {{else}}
-        <p class="metric {{if .PlanChanges}}warn{{else}}ok{{end}}">
-          <span aria-hidden="true">{{if .PlanChanges}}!{{else}}✓{{end}}</span>
-          {{.PlanChanges}} change(s)
-        </p>
-        <p class="muted">Plan <span class="mono">{{short .PlanID}}</span></p>
-        <p><a href="/plan">Review plan</a></p>
-        {{end}}
+        <p class="muted">Calculate the current difference on the Plan screen.</p>
+        <p><a href="/plan">Open plan</a></p>
       </article>
     </section>
 

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -21,10 +22,11 @@ const (
 )
 
 type panelSession struct {
-	Name    string    `json:"name"`
-	Scope   string    `json:"scope"`
-	CSRF    string    `json:"csrf"`
-	Expires time.Time `json:"expires"`
+	Name      string    `json:"name"`
+	Scope     string    `json:"scope"`
+	TokenHash string    `json:"token_hash"`
+	CSRF      string    `json:"csrf"`
+	Expires   time.Time `json:"expires"`
 }
 
 type panelSessionKey struct{}
@@ -40,10 +42,11 @@ func (s *Server) newPanelSession(id identity) (panelSession, error) {
 		return panelSession{}, err
 	}
 	return panelSession{
-		Name:    id.Name,
-		Scope:   id.Scope,
-		CSRF:    csrf,
-		Expires: s.now().Add(s.sessionTTL),
+		Name:      id.Name,
+		Scope:     id.Scope,
+		TokenHash: id.TokenHash,
+		CSRF:      csrf,
+		Expires:   s.now().Add(s.sessionTTL),
 	}, nil
 }
 
@@ -106,10 +109,35 @@ func (s *Server) readPanelSession(r *http.Request) (panelSession, bool) {
 	if err := json.Unmarshal(payload, &session); err != nil {
 		return panelSession{}, false
 	}
-	if session.Name == "" || session.CSRF == "" || !s.now().Before(session.Expires) {
+	if session.Name == "" || session.TokenHash == "" || session.CSRF == "" || !s.now().Before(session.Expires) {
+		return panelSession{}, false
+	}
+	if !s.sessionTokenAlive(session) {
 		return panelSession{}, false
 	}
 	return session, true
+}
+
+// sessionTokenAlive ties the signed cookie to a current token digest. Rotating
+// or removing the token therefore ends the browser session immediately.
+func (s *Server) sessionTokenAlive(session panelSession) bool {
+	runtime := s.runtime.Load()
+	if runtime == nil {
+		return false
+	}
+	for _, token := range runtime.tokens {
+		if token.Name != session.Name || token.Scope != session.Scope {
+			continue
+		}
+		if hex.EncodeToString(token.Digest[:]) != session.TokenHash {
+			continue
+		}
+		if !token.ExpiresAt.IsZero() && !s.now().Before(token.ExpiresAt) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func (s *Server) clearPanelSession(w http.ResponseWriter, r *http.Request) {
@@ -117,12 +145,16 @@ func (s *Server) clearPanelSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) setPanelCookie(w http.ResponseWriter, r *http.Request, name, value string, maxAge int) {
+	secure := r.TLS != nil
+	if runtime := s.runtime.Load(); runtime != nil && runtime.cookieSecure {
+		secure = true
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    value,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   secure,
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   maxAge,
 	})
@@ -134,6 +166,7 @@ func (s *Server) requirePanel(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		session, ok := s.readPanelSession(r)
 		if !ok {
+			s.clearPanelSession(w, r)
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}

@@ -139,6 +139,8 @@ tokens:
 rate_limit:
   requests_per_second: 10
   burst: 20
+panel:
+  cookie_secure: true            # also Secure behind a TLS terminator
 mtls:
   enabled: true
   cert_file: /etc/simpul/server.crt
@@ -150,10 +152,10 @@ webhook:
   intent_in_repo: intent.yaml
 ```
 
-`read` tokens can call intent, plan, drift, group members, and metrics. `apply` tokens can do those too, and only they may call apply; a read token gets `403`. Requests are limited per token name by a token bucket, defaulting to 10 requests per second with a burst of 20. An over-limit request gets `429` with `Retry-After`. Use `simpul token-rotate --name NAME --expires 720h` to write a fresh digest and expiry; the plaintext token is printed once to stdout and never written to the config or a log. Restart `serve` after rotation.
+`read` tokens can call intent, plan, drift, group members, and metrics. `apply` tokens can do those too, and only they may call apply; a read token gets `403`. Requests are limited per token name by a token bucket, defaulting to 10 requests per second with a burst of 20. An over-limit request gets `429` with `Retry-After`. Use `simpul token-rotate --name NAME --expires 720h` to write a fresh digest and expiry; the plaintext token is printed once to stdout and never written to the config or a log. Send `SIGHUP` to reload the file without restarting serve. A valid reload atomically swaps the token set, rate limits, and panel cookie setting; an invalid file keeps the previous configuration and logs an error. Other configuration changes require a restart.
  Missing, unknown, and expired tokens get the same `401` body, so an error cannot reveal whether a token exists. The apply route additionally requires a verified client certificate when mTLS is enabled; when it is disabled, startup logs that apply is token-only.
 
-`GET /metrics` is behind a read token and exposes `simpul_plan_total`, `simpul_apply_total`, `simpul_drift_total`, `simpul_repair_total`, `simpul_apply_duration_seconds`, `simpul_loaded_connections`, and `simpul_last_drift_age_seconds`, each labelled by device. Apply and repair counters are rebuilt from the audit log at scrape time, so a reconcile process sharing the database is visible. `/readyz` checks the store, the intent, and vici; a failure returns 503 with a per-check reason.
+`GET /metrics` is behind a read token and exposes `simpul_plan_total`, `simpul_apply_total`, `simpul_drift_total`, `simpul_repair_total`, `simpul_apply_duration_seconds`, `simpul_loaded_connections`, and `simpul_last_drift_age_seconds`, each labelled by device. `simpul_plan_total` counts explicit `POST /v1/plan` requests only; rendering panel pages does not increment it. Apply and repair counters are rebuilt from the audit log at scrape time, so a reconcile process sharing the database is visible. `/readyz` checks the store, the intent, and vici; a failure returns 503 with a per-check reason.
 
 The OpenAPI 3.1 contract is [docs/openapi.yaml](docs/openapi.yaml). `TestOpenAPIDocumentsEveryRoute` compares the server's registered routes, methods, and response statuses with that document, so a route change without a contract change fails CI.
 
@@ -185,9 +187,9 @@ The webhook requires a valid HMAC signature; without one it returns `401`, and w
 
 ## Control panel
 
-`simpul serve` also serves a browser control panel for the same intent and device. It has five screens: **Overview** (readiness, tunnel health, drift, pending plan), **Tunnels** (config state and daemon state in separate columns), **Groups**, **Plan** (diff, prerequisites, reason, apply), and **Audit**. The pages are Go `html/template` with embedded CSS and htmx; there is no client build step, and every page works without JavaScript.
+`simpul serve` also serves a browser control panel for the same intent and device. It has five screens: **Overview** (readiness, tunnel health, drift, plan link), **Tunnels** (config state and daemon state in separate columns), **Groups**, **Plan** (diff, prerequisites, reason, apply), and **Audit**. The pages are Go `html/template` with embedded CSS and htmx; there is no client build step, and every page works without JavaScript.
 
-Open `http://127.0.0.1:8080/` and enter a configured read or apply token once. The browser receives a signed `HttpOnly`, `SameSite=Strict` session cookie, marked `Secure` on TLS and valid for eight hours. A read session can view but not apply; Plan shows the apply button disabled with the reason. An apply session can use the Plan screen; the button names the effect, such as `Apply 1 change to hq-fw`. The page script disables it until a reason is entered, and the server also rejects a missing reason. Logout and apply use a per-session CSRF token; the login form has its own signed CSRF cookie. With mTLS enabled, a panel apply also needs a verified client certificate.
+Open `http://127.0.0.1:8080/` and enter a configured read or apply token once. The browser receives a signed `HttpOnly`, `SameSite=Strict` session cookie, marked `Secure` on TLS and valid for eight hours. `panel.cookie_secure: true` also marks cookies Secure when TLS terminates in front of serve. Sessions are bound to the token digest: rotating or removing the token ends the browser session on its next request. A read session can view but not apply; Plan shows the apply button disabled with the reason. An apply session can use the Plan screen; the button names the effect, such as `Apply 1 change to hq-fw`. The page script disables it until a reason is entered, and the server also rejects a missing reason. Logout and apply use a per-session CSRF token; the login form has its own signed CSRF cookie. With mTLS enabled, a panel apply also needs a verified client certificate.
 
 The panel never renders secret values or full secret hashes, only the same 12-character prefix used by `plan`. If vici is unavailable, the pages still render and say which part is unavailable instead of returning a blank page. Tables have captions and column headers, the tunnel views use ARIA tabs, and every control has a visible keyboard focus ring.
 

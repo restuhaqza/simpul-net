@@ -71,10 +71,17 @@ func (s *Store) PruneAudit(ctx context.Context, maxAge time.Duration) (int64, er
 		return 0, nil
 	}
 	cutoff := time.Now().Add(-maxAge).UTC().Format(time.RFC3339)
+	// plan_id is NOT NULL in the current schema. The IS NULL branch keeps this
+	// safe for a legacy or imported database whose column predates that
+	// constraint; NULL NOT IN (...) evaluates to NULL and would never prune.
 	result, err := s.db.ExecContext(ctx, `
 		DELETE FROM audit_log
 		WHERE julianday(at) < julianday(?)
-		  AND (plan_id = '' OR plan_id NOT IN (SELECT plan_id FROM applied_plans))`, cutoff)
+		  AND (
+			plan_id IS NULL
+			OR plan_id = ''
+			OR plan_id NOT IN (SELECT plan_id FROM applied_plans)
+		  )`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune audit log: %w", err)
 	}

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/restuhaqza/simpul-net/internal/driver"
@@ -30,11 +31,10 @@ type Server struct {
 	store         *store.Store
 	logger        *log.Logger
 	now           func() time.Time
-	tokens        []tokenRecord
+	runtime       atomic.Pointer[runtimeConfig]
 	webhookSecret []byte
 	plans         *planCache
 	metrics       *metrics.Registry
-	limiter       *rateLimiter
 	applyMu       sync.Mutex
 	lastDriftMu   sync.Mutex
 	lastDrift     map[string]time.Time
@@ -50,6 +50,15 @@ type tokenRecord struct {
 	ExpiresAt time.Time
 }
 
+// runtimeConfig is the part of the serve configuration that SIGHUP can replace
+// without restarting the process. Requests load one immutable snapshot, so a
+// token and its rate-limit bucket cannot come from different reloads.
+type runtimeConfig struct {
+	tokens       []tokenRecord
+	limiter      *rateLimiter
+	cookieSecure bool
+}
+
 // New validates cfg, opens its database, and prepares the strongSwan driver.
 func New(cfg Config) (*Server, error) {
 	cfg = cfg.withDefaults()
@@ -57,6 +66,11 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	secret, err := cfg.webhookSecret()
+	if err != nil {
+		return nil, err
+	}
+
+	runtime, err := buildRuntime(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -83,22 +97,7 @@ func New(cfg Config) (*Server, error) {
 		sessionKey:    sessionKey,
 		sessionTTL:    8 * time.Hour,
 	}
-	if !cfg.RateLimit.Disabled {
-		server.limiter = newRateLimiter(cfg.RateLimit.RequestsPerSecond, cfg.RateLimit.Burst)
-	}
-	for _, token := range cfg.Tokens {
-		digest, ok := decodeTokenHash(token.Hash)
-		if !ok {
-			s.Close()
-			return nil, fmt.Errorf("token %q has an invalid hash", token.Name)
-		}
-		server.tokens = append(server.tokens, tokenRecord{
-			Name:      token.Name,
-			Scope:     token.Scope,
-			Digest:    digest,
-			ExpiresAt: token.ExpiresAt,
-		})
-	}
+	server.runtime.Store(runtime)
 
 	target := strongswan.New(cfg.SwanctlConfig)
 	target.Bin = cfg.SwanctlBin
@@ -118,6 +117,50 @@ func New(cfg Config) (*Server, error) {
 
 // Close releases the database handle.
 func (s *Server) Close() error { return s.store.Close() }
+
+func buildRuntime(cfg Config) (*runtimeConfig, error) {
+	runtime := &runtimeConfig{cookieSecure: cfg.Panel.CookieSecure}
+	for _, token := range cfg.Tokens {
+		digest, ok := decodeTokenHash(token.Hash)
+		if !ok {
+			return nil, fmt.Errorf("token %q has an invalid hash", token.Name)
+		}
+		runtime.tokens = append(runtime.tokens, tokenRecord{
+			Name:      token.Name,
+			Scope:     token.Scope,
+			Digest:    digest,
+			ExpiresAt: token.ExpiresAt,
+		})
+	}
+	if !cfg.RateLimit.Disabled {
+		runtime.limiter = newRateLimiter(cfg.RateLimit.RequestsPerSecond, cfg.RateLimit.Burst)
+	}
+	return runtime, nil
+}
+
+// ReloadConfig reads the serve configuration and atomically swaps the token
+// set, rate limiter, and panel cookie setting. A bad file leaves the old
+// runtime in place; it never contains or logs a token value.
+func (s *Server) ReloadConfig(path string) error {
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		s.logger.Printf("reload %s failed; keeping previous configuration: %v", path, err)
+		return err
+	}
+	cfg = cfg.withDefaults()
+	if err := cfg.validate(); err != nil {
+		s.logger.Printf("reload %s failed; keeping previous configuration: %v", path, err)
+		return err
+	}
+	runtime, err := buildRuntime(cfg)
+	if err != nil {
+		s.logger.Printf("reload %s failed; keeping previous configuration: %v", path, err)
+		return err
+	}
+	s.runtime.Store(runtime)
+	s.logger.Printf("reloaded %d token(s) and rate limits from %s", len(cfg.Tokens), path)
+	return nil
+}
 
 // route is one method and pattern registered on the router. routes is the
 // single source for both Handler and the OpenAPI drift test.
