@@ -29,18 +29,50 @@ func (s *Server) requireRead(next http.Handler) http.Handler {
 	return s.requireScope(ScopeRead, next)
 }
 
-// requireApply accepts only apply tokens, and requires a verified client
-// certificate when mTLS is enabled.
+const panelCSRFHeader = "X-CSRF-Token"
+
+// requireApply accepts an apply-scope bearer token, or an apply-scope panel
+// session carrying its per-session CSRF token. Both paths require a verified
+// client certificate when mTLS is enabled.
 func (s *Server) requireApply(next http.Handler) http.Handler {
-	return s.requireScope(ScopeApply, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.cfg.MTLS.Enabled {
-			if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
-				writeError(w, http.StatusForbidden, "client certificate required")
-				return
-			}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+			s.requireScope(ScopeApply, s.requireApplyCertificate(next)).ServeHTTP(w, r)
+			return
+		}
+
+		session, ok := s.readPanelSession(r)
+		if !ok {
+			s.clearPanelSession(w, r)
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if session.Scope != ScopeApply {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		provided := r.Header.Get(panelCSRFHeader)
+		if provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(session.CSRF)) != 1 {
+			writeError(w, http.StatusForbidden, "CSRF token is missing or wrong")
+			return
+		}
+		if !s.clientCertificateOK(r) {
+			writeError(w, http.StatusForbidden, "client certificate required")
+			return
+		}
+		id := identity{Name: session.Name, Scope: session.Scope, TokenHash: session.TokenHash}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), identityKey{}, id)))
+	})
+}
+
+func (s *Server) requireApplyCertificate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.clientCertificateOK(r) {
+			writeError(w, http.StatusForbidden, "client certificate required")
+			return
 		}
 		next.ServeHTTP(w, r)
-	}))
+	})
 }
 
 func (s *Server) requireScope(need string, next http.Handler) http.Handler {

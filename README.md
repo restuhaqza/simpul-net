@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/restuhaqza/simpul-net/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/restuhaqza/simpul-net/actions/workflows/ci.yml)
 
-Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 added device snapshots, `drift`, secret fingerprints, and daemon health; P3 adds an automatic `reconcile` loop, snapshot retention, an HTTP API with scoped bearer tokens, optional apply mTLS, a GitHub PR webhook, and a server-rendered control panel. P4 starts the React + Vite panel migration at `/app/`.
+Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 added device snapshots, `drift`, secret fingerprints, and daemon health; P3 adds an automatic `reconcile` loop, snapshot retention, an HTTP API with scoped bearer tokens, optional apply mTLS, a GitHub PR webhook, and a server-rendered control panel. P4 ports all five control-panel screens to React + Vite at `/app/` and retires the template panel.
 
-![Simpul control panel overview showing tunnel health, drift, pending plan, and recent audit](docs/screenshots/panel-overview.png)
+![Simpul React control panel overview showing readiness, tunnel health, drift, pending plan, and managed tunnels](docs/screenshots/panel-overview.png)
 
-*Control panel overview with demo data.*
+*React control panel overview with demo data.*
 
 ## Build and test
 
@@ -56,9 +56,9 @@ The script needs Docker with `NET_ADMIN` and a host kernel with ESP support. It 
 
 ## React panel
 
-The migration to a React + Vite control panel starts at `/app/`. Its first screen is Overview, reading live readiness, tunnel health, drift, and the pending plan from JSON endpoints. The existing server-rendered panel remains at `/`, `/tunnels`, `/groups`, `/plan`, and `/audit` until the React screens cover all five.
+The React + Vite control panel lives at `/app/`. All five screens read live data: Overview at `/app/`, Tunnels, Groups, Plan, and Audit. Only the login form remains server-rendered at `/login`, because its CSRF and `next` behavior is already tested. `/` redirects to `/app/`.
 
-`web/` contains Vite, React 19, and TypeScript in strict mode. Design tokens live in `web/src/styles/tokens.css`; the React components use those CSS custom properties. Vite builds to `web/dist`, and `web/embed.go` embeds that directory into the Go binary. The committed `web/dist/placeholder` keeps `go:embed` valid in a clean checkout before npm runs; the build empties and recreates `dist`, then restores the placeholder, while `web/dist` contents stay gitignored.
+`web/` contains Vite, React 19, React Router, and TypeScript in strict mode. Design tokens live in `web/src/styles/tokens.css`; the React components use those CSS custom properties. Vite builds to `web/dist`, and `web/embed.go` embeds that directory into the Go binary. The committed `web/dist/placeholder` keeps `go:embed` valid in a clean checkout before npm runs; the build empties and recreates `dist`, then restores the placeholder, while `web/dist` contents stay gitignored.
 
 Run the two development processes in separate terminals:
 
@@ -87,7 +87,7 @@ docker run --rm -p 8080:8080 \
 
 The image contains the control-plane binary and embedded panel, not strongSwan. A deployment that plans or applies must provide `swanctl` and the charon vici socket through its device integration or a derived image.
 
-The React session bootstrap uses two cookie-authenticated endpoints: `GET /v1/session` returns the display name, scope, and per-session CSRF token, and `GET /v1/overview` returns the live Overview read model. The login form honors `/login?next=/app/` and rejects off-site redirects. CI builds `web/` before `go build` and `go test`, so the embedded assets are real in CI.
+The cookie-authenticated panel endpoints are `GET /v1/session`, `GET /v1/overview`, `GET /v1/tunnels`, `GET /v1/groups`, `GET /v1/plan`, and `GET /v1/audit`. Apply uses `POST /v1/apply` with the session cookie, an apply-scope token session, and `X-CSRF-Token`; the existing bearer-token API path still works. The login form honors `/login?next=/app/` and rejects off-site redirects. CI builds `web/` before `go build` and `go test`, so the embedded assets are real in CI.
 
 ## Commands
 
@@ -230,13 +230,13 @@ The webhook requires a valid HMAC signature; without one it returns `401`, and w
 
 ## Control panel
 
-`simpul serve` also serves the original browser control panel for the same intent and device. It has five screens: **Overview** (readiness, tunnel health, drift, plan link), **Tunnels** (config state and daemon state in separate columns), **Groups**, **Plan** (diff, prerequisites, reason, apply), and **Audit**. The pages are Go `html/template` with embedded CSS and htmx; there is no client build step, and every page works without JavaScript. The React migration is served alongside it at `/app/`.
+`simpul serve` serves the React + Vite control panel at `/app/` for the same intent and device. It has five screens: **Overview** at `/app/`, **Tunnels** at `/app/tunnels`, **Groups** at `/app/groups`, **Plan** at `/app/plan`, and **Audit** at `/app/audit`. Every screen reads live data from a JSON endpoint; the React components contain no sample data. `/` redirects to `/app/`. Only `/login` and `/logout` remain server-rendered, so the login form keeps its existing CSRF and same-origin `next` behavior.
 
-Open `http://127.0.0.1:8080/` and enter a configured read or apply token once. The browser receives a signed `HttpOnly`, `SameSite=Strict` session cookie, marked `Secure` on TLS and valid for eight hours. `panel.cookie_secure: true` also marks cookies Secure when TLS terminates in front of serve. Sessions are bound to the token digest: rotating or removing the token ends the browser session on its next request. A read session can view but not apply; Plan shows the apply button disabled with the reason. An apply session can use the Plan screen; the button names the effect, such as `Apply 1 change to hq-fw`. The page script disables it until a reason is entered, and the server also rejects a missing reason. Logout and apply use a per-session CSRF token; the login form has its own signed CSRF cookie. With mTLS enabled, a panel apply also needs a verified client certificate.
+Open `http://127.0.0.1:8080/app/` and enter a configured read or apply token once. The browser receives a signed `HttpOnly`, `SameSite=Strict` session cookie, marked `Secure` on TLS and valid for eight hours. `panel.cookie_secure: true` also marks cookies Secure when TLS terminates in front of serve. Sessions are bound to the token digest: rotating or removing the token ends the browser session on its next request. A read session can view every screen but cannot apply; Plan shows the apply button disabled with the reason. An apply session can enter a reason and apply from Plan. The button names the effect, such as `Apply 1 change to hq-fw`, and sends the plan id and reason to `POST /v1/apply` with the session's `X-CSRF-Token`. The server still rejects a missing reason, a stale plan, a read-only session, and a missing client certificate when mTLS is enabled.
 
-The panel never renders secret values or full secret hashes, only the same 12-character prefix used by `plan`. If vici is unavailable, the pages still render and say which part is unavailable instead of returning a blank page. Tables have captions and column headers, the tunnel views use ARIA tabs, and every control has a visible keyboard focus ring.
+Overview caches the pending plan for five seconds so loading the screen does not call the device on every request; `?refresh=1` bypasses the cache, and a successful apply invalidates it. The panel never renders secret values or full secret hashes, only the same 12-character prefix used by `plan`. If vici is unavailable, the JSON endpoints return section errors and the screens name the unavailable data instead of inventing values. Tables have captions and column headers, the tunnel view uses ARIA tabs, and every control has a visible keyboard focus ring.
 
-The panel routes are in [docs/openapi.yaml](docs/openapi.yaml) under the `panel` tag. `go test ./internal/api` renders every page and checks login, cookie flags, CSRF rejection, read-only apply rejection, missing reasons, secret redaction, and vici-down rendering.
+The panel endpoints are in [docs/openapi.yaml](docs/openapi.yaml) under the `panel` tag. `go test ./internal/api` checks login, cookie flags, CSRF rejection, read-only apply rejection, session apply auditing, plan caching, live tunnel/group/audit data, and the retired template routes.
 
 ## Repository protection (manual)
 
@@ -262,7 +262,7 @@ internal/render              intent to swanctl.conf, with golden-file tests
 internal/driver              Driver contract, structural diff, health types, fake driver
 internal/driver/strongswan   swanctl.conf parser, vici client, secret fingerprint, integration test
 internal/store               SQLite schema, migrations, audit, snapshots, retention, applied plans
-internal/api                 HTTP API, token scopes, mTLS, GitHub webhook, HTML control panel
+internal/api                 HTTP API, token scopes, mTLS, GitHub webhook, React panel endpoints and login
 internal/audit               audit event types (TODO)
 web                          Vite + React + TypeScript panel and embedded dist placeholder
 testdata                     intent examples, render goldens, resolution golden

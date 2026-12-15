@@ -38,6 +38,10 @@ type Server struct {
 	applyMu       sync.Mutex
 	lastDriftMu   sync.Mutex
 	lastDrift     map[string]time.Time
+	previewMu     sync.Mutex
+	previewAt     time.Time
+	previewCache  planResponse
+	previewErr    string
 	sessionKey    []byte
 	sessionTTL    time.Duration
 	tlsConfig     *tls.Config
@@ -174,9 +178,14 @@ func (s *Server) routes() []route {
 	return []route{
 		{http.MethodGet, "/healthz", http.HandlerFunc(s.handleLiveness)},
 		{http.MethodGet, "/readyz", http.HandlerFunc(s.handleReadiness)},
+		{http.MethodGet, "/", http.HandlerFunc(s.handleRoot)},
 		{http.MethodGet, "/app/", http.HandlerFunc(s.handleSPA)},
 		{http.MethodGet, "/v1/session", http.HandlerFunc(s.handleWebSession)},
 		{http.MethodGet, "/v1/overview", http.HandlerFunc(s.handleWebOverview)},
+		{http.MethodGet, "/v1/tunnels", http.HandlerFunc(s.handleWebTunnels)},
+		{http.MethodGet, "/v1/groups", http.HandlerFunc(s.handleWebGroups)},
+		{http.MethodGet, "/v1/plan", http.HandlerFunc(s.handleWebPlan)},
+		{http.MethodGet, "/v1/audit", http.HandlerFunc(s.handleWebAudit)},
 		{http.MethodGet, "/metrics", s.requireRead(http.HandlerFunc(s.handleMetrics))},
 		{http.MethodGet, "/v1/intent", s.requireRead(http.HandlerFunc(s.handleIntent))},
 		{http.MethodPost, "/v1/plan", s.requireRead(http.HandlerFunc(s.handlePlan))},
@@ -184,16 +193,9 @@ func (s *Server) routes() []route {
 		{http.MethodGet, "/v1/groups/{name}/members", s.requireRead(http.HandlerFunc(s.handleGroupMembers))},
 		{http.MethodPost, "/v1/apply", s.requireApply(http.HandlerFunc(s.handleApply))},
 		{http.MethodPost, "/v1/webhooks/github", http.HandlerFunc(s.handleGitHubWebhook)},
-		{http.MethodGet, "/", s.requirePanel(http.HandlerFunc(s.handlePanelOverview))},
-		{http.MethodGet, "/tunnels", s.requirePanel(http.HandlerFunc(s.handlePanelTunnels))},
-		{http.MethodGet, "/groups", s.requirePanel(http.HandlerFunc(s.handlePanelGroups))},
-		{http.MethodGet, "/plan", s.requirePanel(http.HandlerFunc(s.handlePanelPlan))},
-		{http.MethodGet, "/audit", s.requirePanel(http.HandlerFunc(s.handlePanelAudit))},
 		{http.MethodGet, "/login", http.HandlerFunc(s.handlePanelLoginGet)},
 		{http.MethodPost, "/login", http.HandlerFunc(s.handlePanelLoginPost)},
 		{http.MethodPost, "/logout", s.requirePanel(http.HandlerFunc(s.handlePanelLogout))},
-		{http.MethodPost, "/apply", s.requirePanel(http.HandlerFunc(s.handlePanelApply))},
-		{http.MethodGet, "/static/{path}", http.HandlerFunc(s.handlePanelStatic)},
 	}
 }
 

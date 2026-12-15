@@ -106,105 +106,114 @@ paths:
           $ref: "#/components/responses/MethodNotAllowed"
   /:
     get:
-      operationId: getPanelOverview
+      operationId: getRoot
       tags: [panel]
-      summary: HTML overview of readiness, tunnels, drift, and pending plan
-      security:
-        - panelSession: []
+      summary: Redirect the legacy panel root to the React panel
+      security: []
       responses:
-        "200":
-          description: Overview page.
-          content:
-            text/html:
-              schema:
-                type: string
-        "303":
-          $ref: "#/components/responses/SeeOther"
-        "404":
-          description: Unknown path below the root route.
-          content:
-            text/plain:
-              schema:
-                type: string
-        "405":
-          $ref: "#/components/responses/MethodNotAllowed"
-  /tunnels:
-    get:
-      operationId: getPanelTunnels
-      tags: [panel]
-      summary: HTML tunnels page with config and daemon state columns
-      security:
-        - panelSession: []
-      parameters:
-        - name: view
-          in: query
-          required: false
-          schema:
-            type: string
-            enum: [all, idle, not-loaded]
-      responses:
-        "200":
-          description: Tunnels page. It renders even when vici is unavailable, with an error notice.
-          content:
-            text/html:
-              schema:
-                type: string
         "303":
           $ref: "#/components/responses/SeeOther"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
-  /groups:
+  /v1/tunnels:
     get:
-      operationId: getPanelGroups
+      operationId: getWebTunnels
       tags: [panel]
-      summary: HTML groups and resolved members
+      summary: Read tunnel config and daemon state for the React panel
       security:
         - panelSession: []
       responses:
         "200":
-          description: Groups page.
+          description: Tunnel rows for one device, including section errors.
           content:
-            text/html:
+            application/json:
               schema:
-                type: string
-        "303":
-          $ref: "#/components/responses/SeeOther"
+                $ref: "#/components/schemas/WebTunnels"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
-  /plan:
+  /v1/groups:
     get:
-      operationId: getPanelPlan
+      operationId: getWebGroups
       tags: [panel]
-      summary: HTML plan with diff, prerequisites, reason, and apply control
+      summary: Read resolved groups for the React panel
       security:
         - panelSession: []
       responses:
         "200":
-          description: Plan page.
+          description: Resolved groups and members.
           content:
-            text/html:
+            application/json:
               schema:
-                type: string
-        "303":
-          $ref: "#/components/responses/SeeOther"
+                $ref: "#/components/schemas/WebGroups"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
-  /audit:
+  /v1/plan:
     get:
-      operationId: getPanelAudit
+      operationId: getWebPlan
       tags: [panel]
-      summary: HTML recent audit log
+      summary: Read a fresh plan and apply prerequisites for the React panel
       security:
         - panelSession: []
       responses:
         "200":
-          description: Audit page.
+          description: The current plan, problems, and whether this session may apply it.
           content:
-            text/html:
+            application/json:
               schema:
-                type: string
-        "303":
-          $ref: "#/components/responses/SeeOther"
+                $ref: "#/components/schemas/WebPlan"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+    post:
+      operationId: postPlan
+      tags: [plan]
+      summary: Plan the configured intent against the device
+      description: |
+        The returned plan_id binds the desired configuration to the observed
+        device state. It is required by apply and expires from the server's
+        in-memory cache after 15 minutes.
+      responses:
+        "200":
+          description: A plan with its id, summary, changes, and short secret hashes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Plan"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /v1/audit:
+    get:
+      operationId: getWebAudit
+      tags: [panel]
+      summary: Read recent audit rows for the React panel
+      security:
+        - panelSession: []
+      responses:
+        "200":
+          description: Recent audit rows, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebAudit"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
   /login:
@@ -274,69 +283,6 @@ paths:
           $ref: "#/components/responses/SeeOther"
         "403":
           $ref: "#/components/responses/PanelForbidden"
-        "405":
-          $ref: "#/components/responses/MethodNotAllowed"
-  /apply:
-    post:
-      operationId: postPanelApply
-      tags: [panel]
-      summary: Apply a planned change from the panel
-      description: Requires an apply-scope session, CSRF token, a non-empty reason, and a verified client certificate when mTLS is enabled.
-      security:
-        - panelSession: []
-      requestBody:
-        required: true
-        content:
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: "#/components/schemas/PanelApplyForm"
-      responses:
-        "200":
-          description: Plan page with the apply result.
-          content:
-            text/html:
-              schema:
-                type: string
-        "303":
-          $ref: "#/components/responses/SeeOther"
-        "400":
-          $ref: "#/components/responses/PanelBadRequest"
-        "403":
-          $ref: "#/components/responses/PanelForbidden"
-        "404":
-          $ref: "#/components/responses/PanelNotFound"
-        "409":
-          $ref: "#/components/responses/PanelConflict"
-        "422":
-          $ref: "#/components/responses/PanelUnprocessable"
-        "500":
-          $ref: "#/components/responses/PanelServerError"
-        "502":
-          $ref: "#/components/responses/PanelBadGateway"
-        "405":
-          $ref: "#/components/responses/MethodNotAllowed"
-  "/static/{path}":
-    get:
-      operationId: getPanelStatic
-      tags: [panel]
-      summary: Embedded panel CSS and htmx asset
-      security: []
-      parameters:
-        - $ref: "#/components/parameters/StaticPath"
-      responses:
-        "200":
-          description: Embedded asset.
-          content:
-            application/octet-stream:
-              schema:
-                type: string
-                format: binary
-        "404":
-          description: Asset not found.
-          content:
-            text/plain:
-              schema:
-                type: string
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
   /healthz:
@@ -416,43 +362,27 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
-  /v1/plan:
-    post:
-      operationId: postPlan
-      tags: [plan]
-      summary: Plan the configured intent against the device
-      description: |
-        The returned plan_id binds the desired configuration to the observed
-        device state. It is required by apply and expires from the server's
-        in-memory cache after 15 minutes.
-      responses:
-        "200":
-          description: A plan with its id, summary, changes, and short secret hashes.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Plan"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "429":
-          $ref: "#/components/responses/TooManyRequests"
-        "422":
-          $ref: "#/components/responses/UnprocessableEntity"
-        "500":
-          $ref: "#/components/responses/InternalServerError"
-        "502":
-          $ref: "#/components/responses/BadGateway"
-        "405":
-          $ref: "#/components/responses/MethodNotAllowed"
   /v1/apply:
     post:
       operationId: postApply
       tags: [apply]
       summary: Apply a previously issued plan
       description: |
-        Requires an apply-scope token. When mtls.enabled, a verified client
-        certificate is also required. The reason and plan_id are mandatory.
-        An unknown plan is 404; a plan whose device or intent changed is 409.
+        Requires an apply-scope bearer token, or an apply-scope panel session
+        cookie plus the X-CSRF-Token header. When mtls.enabled, a verified
+        client certificate is also required. The reason and plan_id are
+        mandatory. An unknown plan is 404; a plan whose device or intent
+        changed is 409.
+      security:
+        - bearerAuth: []
+        - panelSession: []
+      parameters:
+        - name: X-CSRF-Token
+          in: header
+          required: false
+          description: Required when authenticating with the panel session cookie.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -612,13 +542,6 @@ components:
         Used by the apply route when mtls.enabled: the client certificate must
         verify against client_ca_file. Read routes remain bearer-token only.
   parameters:
-    StaticPath:
-      name: path
-      in: path
-      required: true
-      schema:
-        type: string
-      example: panel.css
     GroupName:
       name: name
       in: path
@@ -705,12 +628,6 @@ components:
         Location:
           schema:
             type: string
-    PanelBadRequest:
-      description: Missing plan id or reason, or a malformed form.
-      content:
-        text/html:
-          schema:
-            type: string
     PanelUnauthorized:
       description: Invalid token at login.
       content:
@@ -723,32 +640,8 @@ components:
         text/html:
           schema:
             type: string
-    PanelNotFound:
-      description: Unknown plan.
-      content:
-        text/html:
-          schema:
-            type: string
-    PanelConflict:
-      description: Stale plan.
-      content:
-        text/html:
-          schema:
-            type: string
-    PanelUnprocessable:
-      description: Intent is not valid.
-      content:
-        text/html:
-          schema:
-            type: string
     PanelServerError:
       description: Server-side failure while applying, auditing, or creating a session.
-      content:
-        text/html:
-          schema:
-            type: string
-    PanelBadGateway:
-      description: The device could not be read or planned.
       content:
         text/html:
           schema:
@@ -778,16 +671,6 @@ components:
         next:
           type: string
           description: Optional same-origin panel path; only /app/ paths are honored.
-    PanelApplyForm:
-      type: object
-      required: [csrf, plan_id, reason]
-      properties:
-        csrf:
-          type: string
-        plan_id:
-          type: string
-        reason:
-          type: string
     PanelSession:
       type: object
       required: [name, scope, csrf]
@@ -854,6 +737,80 @@ components:
         plan:
           $ref: "#/components/schemas/Plan"
         plan_error:
+          type: string
+    WebTunnels:
+      type: object
+      required: [device, rows]
+      properties:
+        device:
+          type: string
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/PanelTunnel"
+        health_error:
+          type: string
+        intent_error:
+          type: string
+    WebGroups:
+      type: object
+      required: [groups]
+      properties:
+        groups:
+          type: array
+          items:
+            $ref: "#/components/schemas/Group"
+        error:
+          type: string
+    PanelAuditEntry:
+      type: object
+      required: [id, at, actor, action, object, plan_id, summary, reason, result]
+      properties:
+        id:
+          type: integer
+          format: int64
+        at:
+          type: string
+          format: date-time
+        actor:
+          type: string
+        action:
+          type: string
+        object:
+          type: string
+        plan_id:
+          type: string
+        summary:
+          type: string
+        reason:
+          type: string
+        result:
+          type: string
+    WebAudit:
+      type: object
+      required: [rows]
+      properties:
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/PanelAuditEntry"
+    WebPlan:
+      type: object
+      required: [device, plan, apply_allowed]
+      properties:
+        device:
+          type: string
+        plan:
+          $ref: "#/components/schemas/Plan"
+        problems:
+          type: array
+          items:
+            type: string
+        error:
+          type: string
+        apply_allowed:
+          type: boolean
+        apply_blocked_reason:
           type: string
     Status:
       type: object

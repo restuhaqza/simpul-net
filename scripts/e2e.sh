@@ -125,7 +125,7 @@ contains() {
 
 require_tools() {
   local missing=()
-  for tool in go docker curl jq git python3 awk sed grep sha256sum; do
+  for tool in go npm docker curl jq git python3 awk sed grep sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
   if [ "${#missing[@]}" -ne 0 ]; then
@@ -645,9 +645,19 @@ docker info --format 'docker {{.ServerVersion}} cgroup={{.CgroupDriver}}' >/dev/
 
 cd "$ROOT"
 set +e
+npm ci --prefix web >"$WORK/web-install.log" 2>&1
+WEB_INSTALL_RC=$?
+npm run build --prefix web >"$WORK/web-build.log" 2>&1
+WEB_BUILD_RC=$?
 go build -o "$BIN" ./cmd/simpul >"$WORK/build.log" 2>&1
 LAST_RC=$?
 set -e
+if [ "$WEB_INSTALL_RC" -ne 0 ] || [ "$WEB_BUILD_RC" -ne 0 ]; then
+  echo "web build failed:" >&2
+  cat "$WORK/web-install.log" "$WORK/web-build.log" >&2
+  exit 1
+fi
+ok "build Vite panel" "npm ci and production build"
 if [ "$LAST_RC" -ne 0 ]; then
   echo "go build failed:" >&2
   cat "$WORK/build.log" >&2
@@ -1473,7 +1483,7 @@ if [ -n "${STORE_SERVE_PID:-}" ] && kill -0 "$STORE_SERVE_PID" 2>/dev/null; then
 fi
 
 # ---------------------------------------------------------------------------
-# Panel
+# React panel JSON and apply
 # ---------------------------------------------------------------------------
 PANEL_READ_JAR="$WORK/panel-read.cookies"
 if panel_login "$PANEL_READ_TOKEN" "$PANEL_READ_JAR"; then
@@ -1482,51 +1492,80 @@ else
   bad "panel read login" "$LAST_OUT"
 fi
 
-panel_get "$PANEL_READ_JAR" /
-if [ "$PANEL_CODE" = "200" ] && printf '%s' "$PANEL_BODY" | grep -Fq "Overview" && \
-   printf '%s' "$PANEL_BODY" | grep -Fq "Readiness" && printf '%s' "$PANEL_BODY" | grep -Fq "Recent audit"; then
-  ok "panel overview renders real state" "HTTP 200"
+set +e
+ROOT_CODE=$(curl -sS -D "$WORK/root.headers" -o /dev/null -w '%{http_code}' "$BASE/")
+set -e
+if [ "$ROOT_CODE" = "303" ] && grep -Fiq 'Location: /app/' "$WORK/root.headers"; then
+  ok "legacy root redirects to React panel" "HTTP 303 /app/"
 else
-  bad "panel overview renders real state" "HTTP $PANEL_CODE"
-fi
-panel_get "$PANEL_READ_JAR" /tunnels
-if [ "$PANEL_CODE" = "200" ] && printf '%s' "$PANEL_BODY" | grep -Fq "hq-branch-primary" && \
-   printf '%s' "$PANEL_BODY" | grep -Fq "Daemon state"; then
-  ok "panel tunnels renders device state" "HTTP 200"
-else
-  bad "panel tunnels renders device state" "HTTP $PANEL_CODE"
-fi
-panel_get "$PANEL_READ_JAR" /groups
-if [ "$PANEL_CODE" = "200" ] && printf '%s' "$PANEL_BODY" | grep -Fq "hq-primary-net" && \
-   printf '%s' "$PANEL_BODY" | grep -Fq "10.10.0.0/24"; then
-  ok "panel groups renders resolved members" "HTTP 200"
-else
-  bad "panel groups renders resolved members" "HTTP $PANEL_CODE"
-fi
-panel_get "$PANEL_READ_JAR" /plan
-if [ "$PANEL_CODE" = "200" ] && printf '%s' "$PANEL_BODY" | grep -Fq "Prerequisites"; then
-  ok "panel plan renders prerequisites" "HTTP 200"
-else
-  bad "panel plan renders prerequisites" "HTTP $PANEL_CODE"
-fi
-panel_get "$PANEL_READ_JAR" /audit
-if [ "$PANEL_CODE" = "200" ] && printf '%s' "$PANEL_BODY" | grep -Fq "Recent audit entries" && \
-   printf '%s' "$PANEL_BODY" | grep -Fq "seed the E2E baseline"; then
-  ok "panel audit renders stored rows" "HTTP 200"
-else
-  bad "panel audit renders stored rows" "HTTP $PANEL_CODE"
+  LAST_OUT=$(cat "$WORK/root.headers" 2>/dev/null || true)
+  bad "legacy root redirects to React panel" "HTTP $ROOT_CODE"
 fi
 
-READ_CSRF=$(printf '%s' "$PANEL_BODY" | grep -o 'name="csrf" value="[^"]*"' | head -1 | sed 's/.*value="//; s/"$//')
+panel_get "$PANEL_READ_JAR" /app/
+if [ "$PANEL_CODE" = "200" ] && printf '%s' "$PANEL_BODY" | grep -Fq 'id="root"'; then
+  ok "React shell is served" "HTTP 200"
+else
+  bad "React shell is served" "HTTP $PANEL_CODE"
+fi
+
+panel_get "$PANEL_READ_JAR" /v1/session
+READ_CSRF=$(printf '%s' "$PANEL_BODY" | jq -r '.csrf // empty')
+if [ "$PANEL_CODE" = "200" ] && [ -n "$READ_CSRF" ] &&    [ "$(printf '%s' "$PANEL_BODY" | jq -r .scope)" = "read" ]; then
+  ok "panel session endpoint returns identity and CSRF" "read scope"
+else
+  bad "panel session endpoint returns identity and CSRF" "HTTP $PANEL_CODE"
+fi
+
+panel_get "$PANEL_READ_JAR" /v1/overview
+if [ "$PANEL_CODE" = "200" ] &&    [ "$(printf '%s' "$PANEL_BODY" | jq -r .device)" = "$PEER_A" ] &&    [ "$(printf '%s' "$PANEL_BODY" | jq -r .total)" -ge 1 ] &&    [ "$(printf '%s' "$PANEL_BODY" | jq -r '.tunnels | length')" -ge 1 ]; then
+  ok "React overview endpoint returns live data" "HTTP 200"
+else
+  LAST_OUT="$PANEL_BODY"
+  bad "React overview endpoint returns live data" "HTTP $PANEL_CODE"
+fi
+
+panel_get "$PANEL_READ_JAR" /v1/tunnels
+if [ "$PANEL_CODE" = "200" ] && [ "$(printf '%s' "$PANEL_BODY" | jq -r '.rows | length')" -ge 1 ] &&    printf '%s' "$PANEL_BODY" | jq -e '.rows[] | select(.name == "hq-branch-primary")' >/dev/null; then
+  ok "React tunnels endpoint returns live rows" "HTTP 200"
+else
+  LAST_OUT="$PANEL_BODY"
+  bad "React tunnels endpoint returns live rows" "HTTP $PANEL_CODE"
+fi
+
+panel_get "$PANEL_READ_JAR" /v1/groups
+if [ "$PANEL_CODE" = "200" ] &&    printf '%s' "$PANEL_BODY" | jq -e '.groups[] | select(.name == "hq-primary-net")' >/dev/null; then
+  ok "React groups endpoint returns resolved groups" "HTTP 200"
+else
+  LAST_OUT="$PANEL_BODY"
+  bad "React groups endpoint returns resolved groups" "HTTP $PANEL_CODE"
+fi
+
+panel_get "$PANEL_READ_JAR" /v1/audit
+if [ "$PANEL_CODE" = "200" ] && printf '%s' "$PANEL_BODY" | jq -e '.rows | length >= 1' >/dev/null; then
+  ok "React audit endpoint returns stored rows" "HTTP 200"
+else
+  LAST_OUT="$PANEL_BODY"
+  bad "React audit endpoint returns stored rows" "HTTP $PANEL_CODE"
+fi
+
+panel_get "$PANEL_READ_JAR" /v1/plan
+READ_PLAN_ID=$(printf '%s' "$PANEL_BODY" | jq -r '.plan.plan_id // empty')
+if [ "$PANEL_CODE" = "200" ] && [ -n "$READ_PLAN_ID" ] &&    [ "$(printf '%s' "$PANEL_BODY" | jq -r .apply_allowed)" = "false" ] &&    printf '%s' "$PANEL_BODY" | jq -r '.apply_blocked_reason' | grep -Fq "read-only"; then
+  ok "React plan is read-only for a read session" "HTTP 200"
+else
+  LAST_OUT="$PANEL_BODY"
+  bad "React plan is read-only for a read session" "HTTP $PANEL_CODE"
+fi
+
+READ_APPLY_BODY=$(jq -nc --arg plan_id "$READ_PLAN_ID" --arg reason "read-only" '{plan_id:$plan_id,reason:$reason}')
 set +e
-READ_APPLY_CODE=$(curl -sS -b "$PANEL_READ_JAR" -c "$PANEL_READ_JAR" -o "$WORK/panel-read-apply.html" \
-  -w '%{http_code}' -X POST --data-urlencode "csrf=$READ_CSRF" \
-  --data-urlencode "plan_id=anything" --data-urlencode "reason=read-only" "$BASE/apply")
+READ_APPLY_CODE=$(curl -sS -b "$PANEL_READ_JAR" -o "$WORK/panel-read-apply.json"   -w '%{http_code}' -X POST "$BASE/v1/apply"   -H 'Content-Type: application/json' -H "X-CSRF-Token: $READ_CSRF"   --data "$READ_APPLY_BODY")
 set -e
-if [ "$READ_APPLY_CODE" = "403" ] && grep -Fq "read-only" "$WORK/panel-read-apply.html"; then
+if [ "$READ_APPLY_CODE" = "403" ]; then
   ok "panel read session cannot apply" "HTTP 403"
 else
-  LAST_OUT=$(cat "$WORK/panel-read-apply.html" 2>/dev/null | head -10 || true)
+  LAST_OUT=$(cat "$WORK/panel-read-apply.json" 2>/dev/null || true)
   bad "panel read session cannot apply" "HTTP $READ_APPLY_CODE"
 fi
 
@@ -1536,46 +1575,48 @@ if panel_login "$PANEL_APPLY_TOKEN" "$PANEL_APPLY_JAR"; then
 else
   bad "panel apply login" "$LAST_OUT"
 fi
+panel_get "$PANEL_APPLY_JAR" /v1/session
+APPLY_CSRF=$(printf '%s' "$PANEL_BODY" | jq -r '.csrf // empty')
+if [ "$PANEL_CODE" = "200" ] && [ -n "$APPLY_CSRF" ] &&    [ "$(printf '%s' "$PANEL_BODY" | jq -r .scope)" = "apply" ]; then
+  ok "panel apply session exposes apply scope" "apply scope"
+else
+  bad "panel apply session exposes apply scope" "HTTP $PANEL_CODE"
+fi
 
-# Create a real diff so the panel has something to apply.
+# Create a real diff so the SPA has something to apply.
 sed "0,/$ADDR_B/s//198.18.250.253/" "$WORK/api-managed.original" >"$CONFIG_A"
-panel_get "$PANEL_APPLY_JAR" /plan
-PANEL_PLAN_ID=$(printf '%s' "$PANEL_BODY" | grep -o 'name="plan_id" value="[^"]*"' | head -1 | sed 's/.*value="//; s/"$//')
-PANEL_CSRF=$(printf '%s' "$PANEL_BODY" | grep -o 'name="csrf" value="[^"]*"' | head -1 | sed 's/.*value="//; s/"$//')
-if [ "$PANEL_CODE" = "200" ] && [ -n "$PANEL_PLAN_ID" ] && [ -n "$PANEL_CSRF" ] && \
-   printf '%s' "$PANEL_BODY" | grep -Fq "Apply"; then
+panel_get "$PANEL_APPLY_JAR" /v1/plan
+PANEL_PLAN_ID=$(printf '%s' "$PANEL_BODY" | jq -r '.plan.plan_id // empty')
+if [ "$PANEL_CODE" = "200" ] && [ -n "$PANEL_PLAN_ID" ] &&    [ "$(printf '%s' "$PANEL_BODY" | jq -r .apply_allowed)" = "true" ]; then
   ok "panel plan offers an apply" "plan $PANEL_PLAN_ID"
 else
+  LAST_OUT="$PANEL_BODY"
   bad "panel plan offers an apply" "HTTP $PANEL_CODE"
 fi
 
+BAD_CSRF_BODY=$(jq -nc --arg plan_id "$PANEL_PLAN_ID" --arg reason "bad csrf" '{plan_id:$plan_id,reason:$reason}')
 set +e
-BAD_CSRF_CODE=$(curl -sS -b "$PANEL_APPLY_JAR" -c "$PANEL_APPLY_JAR" -o "$WORK/panel-bad-csrf.html" \
-  -w '%{http_code}' -X POST --data-urlencode "csrf=wrong" \
-  --data-urlencode "plan_id=$PANEL_PLAN_ID" --data-urlencode "reason=e2e panel apply" "$BASE/apply")
+BAD_CSRF_CODE=$(curl -sS -b "$PANEL_APPLY_JAR" -o "$WORK/panel-bad-csrf.json"   -w '%{http_code}' -X POST "$BASE/v1/apply"   -H 'Content-Type: application/json' -H 'X-CSRF-Token: wrong'   --data "$BAD_CSRF_BODY")
 set -e
-if [ "$BAD_CSRF_CODE" = "403" ] && grep -Fq "CSRF" "$WORK/panel-bad-csrf.html"; then
+if [ "$BAD_CSRF_CODE" = "403" ] && grep -Fq "CSRF" "$WORK/panel-bad-csrf.json"; then
   ok "panel apply rejects bad CSRF" "HTTP 403"
 else
-  LAST_OUT=$(cat "$WORK/panel-bad-csrf.html" 2>/dev/null | head -10 || true)
+  LAST_OUT=$(cat "$WORK/panel-bad-csrf.json" 2>/dev/null || true)
   bad "panel apply rejects bad CSRF" "HTTP $BAD_CSRF_CODE"
 fi
 
+PANEL_APPLY_BODY=$(jq -nc --arg plan_id "$PANEL_PLAN_ID" --arg reason "e2e panel apply" '{plan_id:$plan_id,reason:$reason}')
 set +e
-PANEL_APPLY_CODE=$(curl -sS -b "$PANEL_APPLY_JAR" -c "$PANEL_APPLY_JAR" -o "$WORK/panel-apply.html" \
-  -w '%{http_code}' -X POST --data-urlencode "csrf=$PANEL_CSRF" \
-  --data-urlencode "plan_id=$PANEL_PLAN_ID" --data-urlencode "reason=e2e panel apply" "$BASE/apply")
+PANEL_APPLY_CODE=$(curl -sS -b "$PANEL_APPLY_JAR" -o "$WORK/panel-apply.json"   -w '%{http_code}' -X POST "$BASE/v1/apply"   -H 'Content-Type: application/json' -H "X-CSRF-Token: $APPLY_CSRF"   --data "$PANEL_APPLY_BODY")
 set -e
-if [ "$PANEL_APPLY_CODE" = "200" ] && grep -Fq "Applied plan" "$WORK/panel-apply.html" && \
-   grep -Fq "Audit row" "$WORK/panel-apply.html"; then
-  ok "panel apply succeeds" "HTTP 200"
+if [ "$PANEL_APPLY_CODE" = "200" ] &&    [ "$(jq -r .result "$WORK/panel-apply.json")" = "applied" ] &&    [ "$(jq -r .plan_id "$WORK/panel-apply.json")" = "$PANEL_PLAN_ID" ]; then
+  ok "panel apply succeeds with session CSRF" "HTTP 200"
 else
-  LAST_OUT=$(cat "$WORK/panel-apply.html" 2>/dev/null | head -15 || true)
-  bad "panel apply succeeds" "HTTP $PANEL_APPLY_CODE"
+  LAST_OUT=$(cat "$WORK/panel-apply.json" 2>/dev/null || true)
+  bad "panel apply succeeds with session CSRF" "HTTP $PANEL_APPLY_CODE"
 fi
 PANEL_ROW=$(db audit-by-reason "e2e panel apply")
-if [ "$(printf '%s' "$PANEL_ROW" | jq -r .actor)" = "e2e-panel-apply" ] && \
-   [ "$(printf '%s' "$PANEL_ROW" | jq -r .result)" = "applied" ]; then
+if [ "$(printf '%s' "$PANEL_ROW" | jq -r .actor)" = "e2e-panel-apply" ] &&    [ "$(printf '%s' "$PANEL_ROW" | jq -r .result)" = "applied" ]; then
   ok "panel apply audits the token name" "actor=e2e-panel-apply"
 else
   LAST_OUT="$PANEL_ROW"
@@ -1617,10 +1658,10 @@ else
   bad "SIGHUP rotates a token in the same process" "rotation did not apply"
 fi
 set +e
-OLD_SESSION_CODE=$(curl -sS -b "$PANEL_APPLY_JAR" -o /dev/null -w '%{http_code}' "$BASE/")
+OLD_SESSION_CODE=$(curl -sS -b "$PANEL_APPLY_JAR" -o /dev/null -w '%{http_code}' "$BASE/v1/session")
 set -e
-if [ "$OLD_SESSION_CODE" = "303" ]; then
-  ok "SIGHUP revokes the old panel session" "HTTP 303 to /login"
+if [ "$OLD_SESSION_CODE" = "401" ]; then
+  ok "SIGHUP revokes the old panel session" "HTTP 401"
 else
   bad "SIGHUP revokes the old panel session" "HTTP $OLD_SESSION_CODE"
 fi

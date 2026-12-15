@@ -318,7 +318,7 @@ Bearer tokens are stored only as `sha256:<64 hex>` digests; the plaintext token 
 
 A `read` token can never apply, even with a valid plan id and reason. The `expires_at` field is optional; an empty value means the token does not expire.
 
-The React panel uses the signed panel cookie instead of a bearer token. `GET /v1/session` exposes only the display name, scope, and per-session CSRF token, never the token digest or plaintext token. `GET /v1/overview` returns the live Overview read model: readiness, tunnel rows, drift, and the pending plan. It returns `200` with section error fields when one device read fails, so the SPA can name the unavailable data without inventing values.
+The React panel uses the signed panel cookie instead of a bearer token. `GET /v1/session` exposes only the display name, scope, and per-session CSRF token, never the token digest or plaintext token. `GET /v1/overview` returns readiness, tunnel rows, drift, and the pending plan; `GET /v1/tunnels`, `GET /v1/groups`, `GET /v1/plan`, and `GET /v1/audit` return the other four read models. They return `200` with section error fields when one device read fails, so the SPA can name the unavailable data without inventing values. `GET /v1/plan` also returns `apply_allowed` and a human-readable `apply_blocked_reason`. `POST /v1/apply` accepts the panel cookie plus `X-CSRF-Token` as an alternative to a bearer token.
 
 ### Metrics and readiness
 
@@ -350,13 +350,18 @@ Rate limiting is a per-token bucket: `rate_limit.requests_per_second` defaults t
 | --- | --- | --- | --- |
 | `GET /healthz` | none | `200` liveness | |
 | `GET /readyz` | none | `200` ready | `503` store, intent, or vici not ready |
+| `GET /` | none | `303` redirect to `/app/` | `405` |
 | `GET /app/` | none | `200` embedded React shell or asset | `404` missing asset, `503` frontend not built |
 | `GET /v1/session` | panel cookie | `200` display name, scope, and CSRF token | `401` invalid session |
 | `GET /v1/overview` | panel cookie | `200` readiness, tunnels, drift, and pending plan | `401` invalid session |
+| `GET /v1/tunnels` | panel cookie | `200` managed and unmanaged tunnel rows | `401` invalid session |
+| `GET /v1/groups` | panel cookie | `200` resolved groups and members | `401` invalid session |
+| `GET /v1/plan` | panel cookie | `200` fresh plan plus apply prerequisites and state | `401` invalid session |
+| `GET /v1/audit` | panel cookie | `200` recent audit rows, newest first | `401` invalid session `500` unreadable audit |
 | `GET /metrics` | read | `200` Prometheus text | `401` `429` `405` |
 | `GET /v1/intent` | read | `200` parsed intent and resolved groups | `401` `429` `422` invalid intent `500` unreadable |
 | `POST /v1/plan` | read | `200` plan id, summary, changes, short secret hashes | `401` `429` `422` `500` unreadable intent, `502` device error |
-| `POST /v1/apply` | apply (+ client cert when mTLS is on) | `200` applied or noop | `400` bad body or missing reason, `401`, `403`, `429`, `404` unknown plan, `409` stale plan, `422`, `500`, `502` |
+| `POST /v1/apply` | apply bearer, or apply panel cookie + `X-CSRF-Token`; client cert when mTLS is on | `200` applied or noop | `400` bad body or missing reason, `401`, `403`, `429`, `404` unknown plan, `409` stale plan, `422`, `500`, `502` |
 | `GET /v1/drift` | read | `200` drift report, including `baseline:false` when there is none | `401` `429` `500` `502` |
 | `GET /v1/groups/{name}/members` | read | `200` group and its prefixes | `401` `429` `404` unknown group, `422` `500` |
 | `POST /v1/webhooks/github` | HMAC signature | `200` planned, `202` ignored event/action | `400` `401` bad signature, `413` body too large, `422` `500` `502` `503` webhook not configured |
@@ -437,9 +442,11 @@ curl -sS -X POST http://127.0.0.1:8080/v1/webhooks/github \
 
 No API response contains a secret value. Intent responses carry `psk_ref` references such as `env:SIMPUL_PSK_HQ_BRANCH`; plan responses carry only short 12-character value hashes under `secret_hashes`, matching plan output. Error bodies are generic for device and credential failures.
 
-### React panel (in progress)
+### React panel
 
-The `/app/` route serves a React + Vite + TypeScript strict panel embedded in the Go binary. The first increment covers Overview only. It reads live data from `/v1/session` and `/v1/overview`; components receive the API response and render no sample data. Design tokens are CSS custom properties in `web/src/styles/tokens.css`, and `StatusPill`, `Card`, and `DataTable` are the shared React primitives.
+The `/app/` route serves a React + Vite + TypeScript strict panel embedded in the Go binary. All five screens are live: Overview at `/app/`, Tunnels at `/app/tunnels`, Groups at `/app/groups`, Plan at `/app/plan`, and Audit at `/app/audit`. The screens read `/v1/session`, `/v1/overview`, `/v1/tunnels`, `/v1/groups`, `/v1/plan`, and `/v1/audit`; components render the API response and contain no sample data. Design tokens are CSS custom properties in `web/src/styles/tokens.css`, and `StatusPill`, `Card`, `DataTable`, and `Feedback` are the shared React primitives.
+
+Overview caches the pending plan for five seconds so a screen load does not call the device every time. `GET /v1/overview?refresh=1` bypasses that cache, the Plan screen always asks for a fresh plan, and a successful apply invalidates the cached preview. `GET /v1/plan` returns the plan plus `apply_allowed` and `apply_blocked_reason`, so the SPA can disable apply for a read-only session, missing mTLS certificate, invalid intent, unavailable device, or an empty plan.
 
 Vite builds into `web/dist`, `web/embed.go` embeds that directory, and the login form returns to `/app/` through `next` only after validating that the target is a local `/app/` path. A committed `web/dist/placeholder` keeps `go:embed` valid in a clean checkout. Vite empties `dist` on build and a small postbuild script restores the placeholder, while `web/dist` assets remain gitignored. The Dockerfile builds Node first, then Go, and uses a distroless runtime. The image carries the control-plane binary and panel, not strongSwan; a deployment that plans or applies must provide `swanctl` and vici through its device integration or a derived image.
 
@@ -450,32 +457,19 @@ go run ./cmd/simpul serve --config simpul-serve.yaml
 npm --prefix web run dev
 ```
 
-Vite proxies `/v1`, `/login`, and `/logout` to `http://127.0.0.1:8080`. CI runs `npm ci` and `npm run build` before Go build, vet, format, and test. The existing HTML panel remains available at `/` and its other routes until the React screens cover all five.
+Vite proxies `/v1`, `/login`, and `/logout` to `http://127.0.0.1:8080`. CI runs `npm ci` and `npm run build` before Go build, vet, format, and test.
 
-### Control panel
+### Browser session and login
 
-`simpul serve` also serves the original server-rendered browser panel for the same intent, device, database, and driver as the API. It uses Go `html/template` with embedded CSS and htmx assets. There is no client framework build step for the legacy pages. The Tunnels refresh control uses htmx, but every page has a complete server-rendered fallback and works without JavaScript.
+Only the login form and logout remain server-rendered. `GET /` returns `303` to `/app/`. The retired GET template routes `/tunnels`, `/groups`, `/plan`, `/audit`, and `/static/{path}` return `404`; `POST /apply` has no route and returns `405`. Their templates, htmx asset, and stylesheet are removed. The login form accepts a configured read or apply token, and `/login?next=/app/` returns to the SPA only after the target passes the local `/app/` check.
 
-| Page | Route | Shows |
-| --- | --- | --- |
-| Login | `GET /login`, `POST /login` | one-time API token form |
-| Overview | `GET /` | readiness, loaded/managed tunnels, drift or no baseline, plan link, managed tunnel list, recent audit |
-| Tunnels | `GET /tunnels` | config-state and daemon-state columns, with `all`, `idle`, and `not-loaded` views |
-| Groups | `GET /groups` | resolved groups, selectors, owners, and members |
-| Plan | `GET /plan` | per-device diff, secret hash prefixes, prerequisites, reason, apply control |
-| Audit | `GET /audit` | the newest 100 audit rows, with object and summary under the reason |
-| Logout | `POST /logout` | clears the browser session |
-| Apply | `POST /apply` | applies a planned change with the operator's reason |
+The browser session is a signed cookie named `simpul_panel_session`: HMAC-SHA256 with a key generated at `serve` startup, `HttpOnly`, `SameSite=Strict`, `Secure` on TLS, and an eight-hour lifetime. The signed payload includes the token digest, so every request checks the session against the live token set; rotating, expiring, or removing the token revokes the session immediately. The signing key is in memory, so a serve restart signs everyone out. `panel.cookie_secure: true` also marks cookies Secure when TLS terminates before serve and `r.TLS` is nil. The login form carries a short-lived signed login CSRF cookie. `GET /v1/session` exposes the per-session CSRF token to the SPA; logout and apply reject a missing or wrong token with `403`.
 
-The login form accepts a configured read or apply token. A read session can view every page but cannot apply: Plan shows the apply button disabled with the reason. An apply session sees the reason field and apply button on Plan. The button names the effect, for example `Apply 1 change to hq-fw`. The page script disables the button until a reason is entered; without JavaScript the button is usable, and the server still rejects an empty reason. When mTLS is enabled, the panel apply also requires a verified client certificate, matching `POST /v1/apply`.
+A read session can view every screen but cannot apply. Plan shows the disabled apply control and the server-provided reason. An apply session can enter a reason and apply from Plan. The button names the effect, for example `Apply 1 change to hq-fw`, and sends the plan id and reason to `POST /v1/apply` with `X-CSRF-Token`. That endpoint accepts either an apply-scope bearer token or an apply-scope panel cookie; both paths require a verified client certificate when mTLS is enabled. The server still rejects a missing reason, a read-only session, a stale plan id, and a plan whose device or intent changed. The apply actor is the session or token name.
 
-The browser session is a signed cookie named `simpul_panel_session`: HMAC-SHA256 with a key generated at `serve` startup, `HttpOnly`, `SameSite=Strict`, `Secure` on TLS, and an eight-hour lifetime. The signed payload includes the token digest, so every request checks the session against the live token set; rotating, expiring, or removing the token revokes the session immediately. The signing key is in memory, so a serve restart signs everyone out. `panel.cookie_secure: true` also marks cookies Secure when TLS terminates before serve and `r.TLS` is nil. The login form carries a short-lived signed login CSRF cookie. Every session page embeds a per-session CSRF token; logout and apply reject a missing or wrong token with `403`. Unauthenticated page requests redirect to `/login` with `303`.
+The JSON endpoints use `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`. The SPA shell and login page are also `no-store`; hashed SPA assets are immutable. The panel never renders a secret value or a full secret hash. Plan responses use the same 12-character hash prefixes as the JSON API and CLI; audit rows shorten plan ids.
 
-The panel never renders a secret value or a full secret hash. Plan responses use the same 12-character hash prefixes as the JSON API and CLI; audit rows shorten plan ids. Error pages are generic for device and credential failures. Panel responses use `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
-
-If vici is unavailable, page handlers still render with `200` and an explicit error: readiness says which check failed, Tunnels marks daemon state unavailable, and Plan says it could not plan against the device. A panel page does not become a `500` merely because the device is down.
-
-Accessibility is part of the template, not an add-on: every form control has a label, tables have captions and `th` scopes, the tunnel views use `role="tablist"`, `role="tab"`, and `role="tabpanel"`, status uses words and icons as well as color, and the embedded stylesheet gives links, buttons, inputs, textareas, and scrollable table regions a visible focus ring. The OpenAPI contract documents every panel route under the `panel` tag.
+If vici is unavailable, the JSON endpoints still return `200` with section error fields. Overview, Tunnels, and Plan name the unavailable data instead of inventing values; an unavailable device does not turn the screen into a blank page. Tables have captions and column headers, the tunnel view uses `role="tablist"`, `role="tab"`, and `role="tabpanel"`, status uses words as well as color, and every control has a visible keyboard focus ring. The OpenAPI contract documents every panel endpoint under the `panel` tag.
 
 ## Audit
 
@@ -501,7 +495,7 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - **P1 (done):** strongSwan renderer, strongSwan driver, `plan`/`apply`/`observe`, audit log, live Docker verification.
 - **P2 (done):** device snapshots, `drift` against the last applied plan, secret fingerprints, direct-vici health.
 - **P3 (done):** automatic `reconcile` with a narrow repair policy, backoff, and an audit trace; snapshot and audit retention through `prune`; the HTTP API with scoped bearer tokens, token rotation, per-token rate limits, optional apply mTLS, a GitHub PR webhook, Prometheus metrics, and readiness checks; and the server-rendered control panel MVP. The OpenAPI 3.1 contract and CI checks are in place.
-- **P4 (in progress):** React + Vite panel scaffold, embedded production build, a distroless multi-stage image, `/v1/session` and `/v1/overview`, and the React Overview screen. Tunnels, Groups, Plan, and Audit remain on the legacy server-rendered routes.
+- **P4 (done):** React + Vite panel with all five screens, cookie-session JSON endpoints, apply through the SPA with CSRF and plan-id binding, a short Overview plan cache, the embedded production build, a distroless multi-stage image, and removal of the template panel. Only login and logout remain server-rendered.
 
 ## Known limitations
 
@@ -519,11 +513,12 @@ Snapshot retention runs on every `observe` and on demand through `simpul prune`.
 - One `serve` process serves one intent and one device. Token rotation is a CLI operation followed by `SIGHUP` (or a restart); there is no HTTP rotation endpoint. Rate limit buckets are in-memory and reset on restart or configuration reload. Applying needs the same credential environment variables as the CLI, because the driver resolves secret references at apply time.
 - Issued API plan ids live in memory for 15 minutes. A restart invalidates them, and an apply after a restart gets `404`, even for a plan that was valid before. The API plan id binds desired and observed state; the applied-plan baseline stores that API id.
 - The GitHub webhook needs `git` and a local repository checkout at `webhook.repo`; it reads `intent_in_repo` at the PR head commit but never checks out the tree. It only accepts the listed pull_request actions and cannot apply.
-- mTLS gates both apply routes, JSON and panel; read routes still rely on bearer tokens. When mTLS is disabled both apply routes are token-only and startup says so. The panel has no user accounts or role administration: a configured token determines the session scope. Session keys are in memory, so a serve restart signs everyone out. The panel edits no intent or device fields; it only reviews and applies the rendered plan.
+- mTLS gates `POST /v1/apply` for both the bearer and panel-session paths; read routes still rely on bearer tokens or the panel cookie. When mTLS is disabled the apply path is token-only and startup says so. The panel has no user accounts or role administration: a configured token determines the session scope. Session keys are in memory, so a serve restart signs everyone out. The panel edits no intent or device fields; it only reviews and applies the rendered plan. Apply is available only from the Plan screen.
 - Metrics are process-local except the apply and repair counters, which are reconstructed from the audit log at scrape time. CLI plan and drift operations are not part of the API process's counters, and apply duration covers API applies only.
 - CI runs only hermetic checks and never the Docker integration test. Branch protection and the required status check are repository settings that the account owner must configure manually; see the README.
 - The Docker integration peers use strongSwan's kernel-netlink backend, so the host kernel must support ESP (`esp4` loaded or built in). The test no longer needs `/dev/net/tun`.
-- The E2E script cannot force the store readiness check to fail by removing or chmodding the SQLite file behind a live process, because `Ping` runs `SELECT 1` on the open handle. It reports a skip for that one probe; the vici `503` path is still exercised. The store failure branch would need an in-process test or a deliberate failpoint. The script uses HTTP cookies and forms for the panel, not a browser accessibility or visual matrix.
-- The React migration covers Overview only. Tunnels, Groups, Plan, and Audit are still server-rendered at the legacy routes, and the React nav links to them. Applying from the React panel is not implemented yet; the pending plan links to the legacy Plan screen.
+- The E2E script cannot force the store readiness check to fail by removing or chmodding the SQLite file behind a live process, because `Ping` runs `SELECT 1` on the open handle. It reports a skip for that one probe; the vici `503` path is still exercised. The store failure branch would need an in-process test or a deliberate failpoint. The script checks the SPA shell and JSON endpoints with HTTP cookies, not a browser accessibility or visual matrix.
+- The React panel has no automation for browser rendering, keyboard traversal, or responsive layout. The Go API tests and the e2e script cover the JSON contracts, CSRF, apply, and session behavior, but visual and accessibility checks remain manual.
+- The Overview plan preview is a five-second in-memory cache for one process. A second serve process has its own cache, and a plan can be up to five seconds stale until the Plan screen or `?refresh=1` asks again.
 - A clean checkout builds from the embed placeholder and serves `503` at `/app/` until `npm --prefix web run build` runs. CI and the Dockerfile build the frontend first, so shipped binaries contain the real shell.
 - The distroless image contains the control-plane binary and embedded web assets, not strongSwan, `swanctl`, or charon. Planning and applying inside that container needs a derived image or a device integration that provides `swanctl` and the vici socket.

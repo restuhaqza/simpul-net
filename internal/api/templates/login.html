@@ -1,25 +1,106 @@
-{{define "login"}}<!doctype html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
   <title>Sign in · Simpul</title>
-  <link rel="stylesheet" href="/static/panel.css">
+  <style>
+    :root {
+      --ink: #0C1512;
+      --surface: #132320;
+      --border: #1F3A33;
+      --brand: #2BB673;
+      --brand-hover: #34C982;
+      --danger: #E5484D;
+      --text: #E8F1ED;
+      --muted: #93ADA4;
+      --radius: 6px;
+      --radius-lg: 10px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
+      --space-6: 24px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--ink);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      line-height: 1.5;
+    }
+    a { color: var(--brand); }
+    a:focus-visible, button:focus-visible, input:focus-visible {
+      outline: 2px solid var(--brand);
+      outline-offset: 2px;
+    }
+    .login-card {
+      width: min(440px, calc(100% - 32px));
+      margin: 12vh auto 0;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      background: var(--surface);
+      padding: var(--space-6);
+    }
+    .wordmark {
+      margin: 0 0 var(--space-4);
+      color: var(--brand);
+      font-size: 0.9rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: lowercase;
+    }
+    h1 { margin: 0 0 var(--space-2); font-size: 1.7rem; }
+    p { margin: 0 0 var(--space-4); color: var(--muted); }
+    label { display: block; margin-bottom: var(--space-2); font-weight: 600; }
+    input {
+      width: 100%;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--ink);
+      color: var(--text);
+      font: inherit;
+      padding: 10px var(--space-3);
+    }
+    button {
+      margin-top: var(--space-4);
+      border: 1px solid var(--brand);
+      border-radius: var(--radius);
+      background: var(--brand);
+      color: var(--ink);
+      cursor: pointer;
+      font: inherit;
+      font-weight: 650;
+      padding: var(--space-2) var(--space-4);
+    }
+    button:hover { background: var(--brand-hover); }
+    .alert {
+      margin-bottom: var(--space-4);
+      border: 1px solid color-mix(in srgb, var(--danger) 46%, var(--border));
+      border-radius: var(--radius);
+      background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+      color: var(--danger);
+      padding: var(--space-3);
+    }
+    .small { font-size: 0.86rem; }
+  </style>
 </head>
-<body class="login-body">
+<body>
   <main class="login-card" id="main">
     <p class="wordmark">simpul</p>
     <h1>Sign in</h1>
-    <p class="muted">Enter a serve token once. The browser receives a signed, HttpOnly session cookie; the token is not stored in the page.</p>
-    {{if .Error}}<div class="alert danger" role="alert">{{.Error}}</div>{{end}}
+    <p>Enter a serve token once. The browser receives a signed, HttpOnly session cookie; the token is not stored in the page.</p>
+    {{if .Error}}<div class="alert" role="alert">{{.Error}}</div>{{end}}
     <form method="post" action="/login">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <input type="hidden" name="next" value="{{.Next}}">
       <label for="token">API token</label>
       <input id="token" name="token" type="password" required autocomplete="current-password" autofocus>
-      <button type="submit" class="button">Sign in</button>
+      <button type="submit">Sign in</button>
     </form>
-    <p class="muted small">Read tokens can view the panel. Apply tokens can also apply from the Plan screen.</p>
+    <p class="small">Read tokens can view the panel. Apply tokens can also apply from the Plan screen.</p>
   </main>
 </body>
-</html>{{end}}
+</html>

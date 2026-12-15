@@ -387,6 +387,7 @@ func (s *Server) performApply(ctx context.Context, planID, reason, actor string)
 	// interleave with another request for the same device.
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	defer s.invalidatePreviewPlan()
 
 	state, problems, err := s.loadDesired()
 	if err != nil {

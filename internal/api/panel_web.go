@@ -1,8 +1,12 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strings"
+	"time"
+
+	"github.com/restuhaqza/simpul-net/internal/driver"
 )
 
 // webSessionResponse is the minimum identity the SPA needs from the HttpOnly
@@ -33,16 +37,67 @@ type webOverviewResponse struct {
 	PlanError   string            `json:"plan_error,omitempty"`
 }
 
+const previewPlanTTL = 5 * time.Second
+
 func writePanelJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, status, value)
 }
 
-func (s *Server) handleWebSession(w http.ResponseWriter, r *http.Request) {
+// previewPlan briefly caches the pending plan for Overview. The Plan screen
+// asks for a fresh calculation, and an apply invalidates the cache.
+func (s *Server) previewPlan(ctx context.Context, want driver.Config, refresh bool) (planResponse, string) {
+	s.previewMu.Lock()
+	defer s.previewMu.Unlock()
+
+	if !refresh && !s.previewAt.IsZero() && s.now().Sub(s.previewAt) < previewPlanTTL {
+		return s.previewCache, s.previewErr
+	}
+	diff, err := s.device.Plan(ctx, s.target(), want)
+	if err != nil {
+		plan := planResponse{Device: s.cfg.Device}
+		s.previewAt = s.now()
+		s.previewCache = plan
+		s.previewErr = "could not plan against the device"
+		return plan, s.previewErr
+	}
+	token := planToken(diff)
+	s.plans.remember(token)
+	plan := renderPlan(s.cfg.Device, diff, token)
+	s.previewAt = s.now()
+	s.previewCache = plan
+	s.previewErr = ""
+	return plan, ""
+}
+
+func (s *Server) invalidatePreviewPlan() {
+	s.previewMu.Lock()
+	defer s.previewMu.Unlock()
+	s.previewAt = time.Time{}
+	s.previewCache = planResponse{}
+	s.previewErr = ""
+}
+
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func (s *Server) requireWebSession(w http.ResponseWriter, r *http.Request) (panelSession, bool) {
 	session, ok := s.readPanelSession(r)
 	if !ok {
 		s.clearPanelSession(w, r)
 		writePanelJSON(w, http.StatusUnauthorized, errorResponse{Error: "unauthorized"})
+		return panelSession{}, false
+	}
+	return session, true
+}
+
+func (s *Server) handleWebSession(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireWebSession(w, r)
+	if !ok {
 		return
 	}
 	writePanelJSON(w, http.StatusOK, webSessionResponse{
@@ -98,14 +153,8 @@ func (s *Server) handleWebOverview(w http.ResponseWriter, r *http.Request) {
 
 	response.Plan = planResponse{Device: s.cfg.Device, Changes: []changeJSON{}}
 	if response.IntentError == "" {
-		diff, planErr := s.device.Plan(ctx, s.target(), state.Config)
-		if planErr != nil {
-			response.PlanError = "could not plan against the device"
-		} else {
-			token := planToken(diff)
-			s.plans.remember(token)
-			response.Plan = renderPlan(s.cfg.Device, diff, token)
-		}
+		refresh := r.URL.Query().Get("refresh") == "1"
+		response.Plan, response.PlanError = s.previewPlan(ctx, state.Config, refresh)
 	}
 
 	writePanelJSON(w, http.StatusOK, response)
