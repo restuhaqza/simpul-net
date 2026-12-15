@@ -92,7 +92,8 @@
 {{else}}
 <section class="card">
   <h2>Apply</h2>
-  <p class="alert-inline warn"><span aria-hidden="true">!</span> Your session cannot apply: it is read-only, the client certificate is missing, or the plan is unavailable.</p>
+  <p class="alert-inline warn"><span aria-hidden="true">!</span> {{.ApplyBlockedReason}}</p>
+  <button id="apply-button" type="button" class="button" disabled aria-disabled="true">Apply plan</button>
 </section>
 {{end}}
 {{template "foot" .}}{{end}}

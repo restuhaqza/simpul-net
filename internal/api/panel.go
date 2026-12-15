@@ -108,12 +108,13 @@ type groupsData struct {
 }
 
 type planData struct {
-	Meta      panelMeta
-	Plan      planResponse
-	Problems  []string
-	Err       string
-	Prereqs   []panelPrereq
-	ApplyOpen bool
+	Meta               panelMeta
+	Plan               planResponse
+	Problems           []string
+	Err                string
+	Prereqs            []panelPrereq
+	ApplyOpen          bool
+	ApplyBlockedReason string
 }
 
 type auditData struct {

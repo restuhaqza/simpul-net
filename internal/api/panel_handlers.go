@@ -240,17 +240,30 @@ func (s *Server) renderPlanPage(w http.ResponseWriter, r *http.Request, session 
 
 	scopeOK := session.Scope == ScopeApply
 	certOK := s.clientCertificateOK(r)
-	planOK := data.Err == "" && len(data.Problems) == 0
+	planOK := data.Err == "" && len(data.Problems) == 0 && len(data.Plan.Changes) > 0
 	data.Prereqs = []panelPrereq{
 		{Label: "Apply-scope session", OK: scopeOK, Detail: "read-only sessions cannot apply"},
-		{Label: "Plan available", OK: planOK, Detail: "current diff and device reachable"},
+		{Label: "Plan available", OK: planOK, Detail: "current diff must contain changes"},
 	}
 	if s.cfg.MTLS.Enabled {
 		data.Prereqs = append(data.Prereqs, panelPrereq{
 			Label: "Client certificate verified", OK: certOK, Detail: "required because mTLS is enabled",
 		})
 	}
-	data.ApplyOpen = scopeOK && certOK && planOK
+	switch {
+	case !scopeOK:
+		data.ApplyBlockedReason = "This session is read-only. Sign in with an apply-scope token to apply."
+	case !certOK:
+		data.ApplyBlockedReason = "A verified client certificate is required to apply."
+	case data.Err != "":
+		data.ApplyBlockedReason = "The plan is unavailable, so apply is disabled."
+	case len(data.Problems) > 0:
+		data.ApplyBlockedReason = "The intent is not valid, so apply is disabled."
+	case len(data.Plan.Changes) == 0:
+		data.ApplyBlockedReason = "There are no changes to apply."
+	default:
+		data.ApplyOpen = true
+	}
 
 	if data.Err != "" || len(data.Problems) > 0 {
 		data.Meta.Error = data.Err

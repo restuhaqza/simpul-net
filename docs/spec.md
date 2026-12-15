@@ -422,7 +422,7 @@ No API response contains a secret value. Intent responses carry `psk_ref` refere
 | Logout | `POST /logout` | clears the browser session |
 | Apply | `POST /apply` | applies a planned change with the operator's reason |
 
-The login form accepts a configured read or apply token. A read session can view every page but cannot apply. An apply session sees the reason field and apply button on Plan. The page script disables the button until a reason is entered; without JavaScript the button is usable, and the server still rejects an empty reason. When mTLS is enabled, the panel apply also requires a verified client certificate, matching `POST /v1/apply`.
+The login form accepts a configured read or apply token. A read session can view every page but cannot apply: Plan shows the apply button disabled with the reason. An apply session sees the reason field and apply button on Plan. The page script disables the button until a reason is entered; without JavaScript the button is usable, and the server still rejects an empty reason. When mTLS is enabled, the panel apply also requires a verified client certificate, matching `POST /v1/apply`.
 
 The browser session is a signed cookie named `simpul_panel_session`: HMAC-SHA256 with a key generated at `serve` startup, `HttpOnly`, `SameSite=Strict`, `Secure` on TLS, and an eight-hour lifetime. The signing key is in memory, so a serve restart signs everyone out. The login form carries a short-lived signed login CSRF cookie. Every session page embeds a per-session CSRF token; logout and apply reject a missing or wrong token with `403`. Unauthenticated page requests redirect to `/login` with `303`.
 

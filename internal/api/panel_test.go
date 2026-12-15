@@ -226,7 +226,7 @@ func TestPanelPagesRenderWithReadSession(t *testing.T) {
 		{"/", []string{"Overview", "Readiness", "Drift", "Pending plan", "no baseline", "0 / 2", `aria-label="Summary"`}},
 		{"/tunnels", []string{"Tunnels", `<th scope="col">Config state</th>`, `<th scope="col">Daemon state</th>`, `role="tablist"`, `role="tabpanel"`, "hq-branch-primary"}},
 		{"/groups", []string{"Groups", `<th scope="col">Group</th>`, "hq-prod", "10.10.0.0/24"}},
-		{"/plan", []string{"Plan", "Prerequisites", "add connection hq-branch-primary", "read-only sessions cannot apply", "hq-fw", "button.disabled = true"}},
+		{"/plan", []string{"Plan", "Prerequisites", "add connection hq-branch-primary", "read-only sessions cannot apply", "This session is read-only", `id="apply-button"`, "disabled", "hq-fw", "button.disabled = true"}},
 		{"/audit", []string{"Audit", "Recent audit entries", `<th scope="col">Time</th>`, "No audit rows yet."}},
 	}
 	for _, page := range pages {
