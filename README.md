@@ -4,6 +4,10 @@
 
 Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 added device snapshots, `drift`, secret fingerprints, and daemon health; P3 adds an automatic `reconcile` loop, snapshot retention, an HTTP API with scoped bearer tokens, optional apply mTLS, a GitHub PR webhook, and a server-rendered control panel.
 
+![Simpul control panel overview showing tunnel health, drift, pending plan, and recent audit](docs/screenshots/panel-overview.png)
+
+*Control panel overview with demo data.*
+
 ## Build and test
 
 ```sh
