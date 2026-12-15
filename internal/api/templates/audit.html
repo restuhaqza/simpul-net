@@ -1,0 +1,45 @@
+{{define "audit"}}{{template "head" .}}
+<section class="page-head">
+  <div>
+    <p class="eyebrow">Audit</p>
+    <h1>Audit</h1>
+    <p class="muted">Newest first. Reasons are operator supplied; results include failures.</p>
+  </div>
+</section>
+
+{{if .Err}}<div class="alert danger" role="alert"><strong>Audit:</strong> {{.Err}}</div>{{end}}
+
+<div class="table-wrap" tabindex="0" role="region" aria-label="Audit table">
+<table>
+  <caption>Recent audit entries</caption>
+  <thead>
+    <tr>
+      <th scope="col">Time</th>
+      <th scope="col">Actor</th>
+      <th scope="col">Action</th>
+      <th scope="col">Plan</th>
+      <th scope="col">Result</th>
+      <th scope="col">Reason</th>
+    </tr>
+  </thead>
+  <tbody>
+    {{range .Rows}}
+    <tr>
+      <td class="nowrap">{{at .At}}</td>
+      <td>{{.Actor}}</td>
+      <td>{{.Action}}</td>
+      <td class="mono">{{short .PlanID}}</td>
+      <td><span class="state {{resultClass .Result}}">{{.Result}}</span></td>
+      <td class="audit-reason">
+        <span>{{.Reason}}</span>
+        {{if .Object}}<span class="audit-meta mono small wrap">{{.Object}}</span>{{end}}
+        {{if .Summary}}<span class="audit-meta small">{{.Summary}}</span>{{end}}
+      </td>
+    </tr>
+    {{else}}
+    <tr><td colspan="6" class="muted">No audit rows yet.</td></tr>
+    {{end}}
+  </tbody>
+</table>
+</div>
+{{template "foot" .}}{{end}}

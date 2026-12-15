@@ -1,0 +1,24 @@
+{{define "login"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Simpul</title>
+  <link rel="stylesheet" href="/static/panel.css">
+</head>
+<body class="login-body">
+  <main class="login-card" id="main">
+    <p class="wordmark">simpul</p>
+    <h1>Sign in</h1>
+    <p class="muted">Enter a serve token once. The browser receives a signed, HttpOnly session cookie; the token is not stored in the page.</p>
+    {{if .Error}}<div class="alert danger" role="alert">{{.Error}}</div>{{end}}
+    <form method="post" action="/login">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <label for="token">API token</label>
+      <input id="token" name="token" type="password" required autocomplete="current-password" autofocus>
+      <button type="submit" class="button">Sign in</button>
+    </form>
+    <p class="muted small">Read tokens can view the panel. Apply tokens can also apply from the Plan screen.</p>
+  </main>
+</body>
+</html>{{end}}

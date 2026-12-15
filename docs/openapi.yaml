@@ -20,7 +20,235 @@ tags:
   - name: drift
   - name: groups
   - name: webhook
+  - name: panel
 paths:
+  /:
+    get:
+      operationId: getPanelOverview
+      tags: [panel]
+      summary: HTML overview of readiness, tunnels, drift, and pending plan
+      security:
+        - panelSession: []
+      responses:
+        "200":
+          description: Overview page.
+          content:
+            text/html:
+              schema:
+                type: string
+        "303":
+          $ref: "#/components/responses/SeeOther"
+        "404":
+          description: Unknown path below the root route.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /tunnels:
+    get:
+      operationId: getPanelTunnels
+      tags: [panel]
+      summary: HTML tunnels page with config and daemon state columns
+      security:
+        - panelSession: []
+      parameters:
+        - name: view
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [all, idle, not-loaded]
+      responses:
+        "200":
+          description: Tunnels page. It renders even when vici is unavailable, with an error notice.
+          content:
+            text/html:
+              schema:
+                type: string
+        "303":
+          $ref: "#/components/responses/SeeOther"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /groups:
+    get:
+      operationId: getPanelGroups
+      tags: [panel]
+      summary: HTML groups and resolved members
+      security:
+        - panelSession: []
+      responses:
+        "200":
+          description: Groups page.
+          content:
+            text/html:
+              schema:
+                type: string
+        "303":
+          $ref: "#/components/responses/SeeOther"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /plan:
+    get:
+      operationId: getPanelPlan
+      tags: [panel]
+      summary: HTML plan with diff, prerequisites, reason, and apply control
+      security:
+        - panelSession: []
+      responses:
+        "200":
+          description: Plan page.
+          content:
+            text/html:
+              schema:
+                type: string
+        "303":
+          $ref: "#/components/responses/SeeOther"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /audit:
+    get:
+      operationId: getPanelAudit
+      tags: [panel]
+      summary: HTML recent audit log
+      security:
+        - panelSession: []
+      responses:
+        "200":
+          description: Audit page.
+          content:
+            text/html:
+              schema:
+                type: string
+        "303":
+          $ref: "#/components/responses/SeeOther"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /login:
+    get:
+      operationId: getPanelLogin
+      tags: [panel]
+      summary: HTML login form with a signed login CSRF cookie
+      security: []
+      responses:
+        "200":
+          description: Login page.
+          content:
+            text/html:
+              schema:
+                type: string
+        "303":
+          $ref: "#/components/responses/SeeOther"
+        "500":
+          $ref: "#/components/responses/PanelServerError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+    post:
+      operationId: postPanelLogin
+      tags: [panel]
+      summary: Exchange an API token for a signed browser session
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: "#/components/schemas/PanelLoginForm"
+      responses:
+        "303":
+          $ref: "#/components/responses/SeeOther"
+        "401":
+          $ref: "#/components/responses/PanelUnauthorized"
+        "403":
+          $ref: "#/components/responses/PanelForbidden"
+        "500":
+          $ref: "#/components/responses/PanelServerError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /logout:
+    post:
+      operationId: postPanelLogout
+      tags: [panel]
+      summary: Clear the browser session
+      security:
+        - panelSession: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: "#/components/schemas/PanelCSRFForm"
+      responses:
+        "303":
+          $ref: "#/components/responses/SeeOther"
+        "403":
+          $ref: "#/components/responses/PanelForbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  /apply:
+    post:
+      operationId: postPanelApply
+      tags: [panel]
+      summary: Apply a planned change from the panel
+      description: Requires an apply-scope session, CSRF token, a non-empty reason, and a verified client certificate when mTLS is enabled.
+      security:
+        - panelSession: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: "#/components/schemas/PanelApplyForm"
+      responses:
+        "200":
+          description: Plan page with the apply result.
+          content:
+            text/html:
+              schema:
+                type: string
+        "303":
+          $ref: "#/components/responses/SeeOther"
+        "400":
+          $ref: "#/components/responses/PanelBadRequest"
+        "403":
+          $ref: "#/components/responses/PanelForbidden"
+        "404":
+          $ref: "#/components/responses/PanelNotFound"
+        "409":
+          $ref: "#/components/responses/PanelConflict"
+        "422":
+          $ref: "#/components/responses/PanelUnprocessable"
+        "500":
+          $ref: "#/components/responses/PanelServerError"
+        "502":
+          $ref: "#/components/responses/PanelBadGateway"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+  "/static/{path}":
+    get:
+      operationId: getPanelStatic
+      tags: [panel]
+      summary: Embedded panel CSS and htmx asset
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/StaticPath"
+      responses:
+        "200":
+          description: Embedded asset.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "404":
+          description: Asset not found.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
   /healthz:
     get:
       operationId: getLiveness
@@ -283,12 +511,24 @@ components:
       description: |
         Authorization: Bearer <token>. The server stores only sha256:<hex>
         digests. Missing, unknown, and expired tokens all return 401.
+    panelSession:
+      type: apiKey
+      in: cookie
+      name: simpul_panel_session
+      description: Signed HttpOnly browser session created by POST /login.
     mutualTLS:
       type: mutualTLS
       description: |
         Used by the apply route when mtls.enabled: the client certificate must
         verify against client_ca_file. Read routes remain bearer-token only.
   parameters:
+    StaticPath:
+      name: path
+      in: path
+      required: true
+      schema:
+        type: string
+      example: panel.css
     GroupName:
       name: name
       in: path
@@ -369,6 +609,60 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    SeeOther:
+      description: Browser redirect, usually to the login page or after login/logout.
+      headers:
+        Location:
+          schema:
+            type: string
+    PanelBadRequest:
+      description: Missing plan id or reason, or a malformed form.
+      content:
+        text/html:
+          schema:
+            type: string
+    PanelUnauthorized:
+      description: Invalid token at login.
+      content:
+        text/html:
+          schema:
+            type: string
+    PanelForbidden:
+      description: Session, CSRF, scope, or client-certificate rejection.
+      content:
+        text/html:
+          schema:
+            type: string
+    PanelNotFound:
+      description: Unknown plan.
+      content:
+        text/html:
+          schema:
+            type: string
+    PanelConflict:
+      description: Stale plan.
+      content:
+        text/html:
+          schema:
+            type: string
+    PanelUnprocessable:
+      description: Intent is not valid.
+      content:
+        text/html:
+          schema:
+            type: string
+    PanelServerError:
+      description: Server-side failure while applying, auditing, or creating a session.
+      content:
+        text/html:
+          schema:
+            type: string
+    PanelBadGateway:
+      description: The device could not be read or planned.
+      content:
+        text/html:
+          schema:
+            type: string
     MethodNotAllowed:
       description: The method is not registered for this path.
       content:
@@ -376,6 +670,31 @@ components:
           schema:
             type: string
   schemas:
+    PanelCSRFForm:
+      type: object
+      required: [csrf]
+      properties:
+        csrf:
+          type: string
+    PanelLoginForm:
+      type: object
+      required: [csrf, token]
+      properties:
+        csrf:
+          type: string
+        token:
+          type: string
+          format: password
+    PanelApplyForm:
+      type: object
+      required: [csrf, plan_id, reason]
+      properties:
+        csrf:
+          type: string
+        plan_id:
+          type: string
+        reason:
+          type: string
     Status:
       type: object
       required: [status]

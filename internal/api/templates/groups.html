@@ -1,0 +1,43 @@
+{{define "groups"}}{{template "head" .}}
+<section class="page-head">
+  <div>
+    <p class="eyebrow">Observe</p>
+    <h1>Groups</h1>
+    <p class="muted">Every group resolves to at least one prefix; an empty group is an error.</p>
+  </div>
+</section>
+
+{{if .Err}}<div class="alert danger" role="alert"><strong>Intent:</strong> {{.Err}}</div>{{end}}
+
+<div class="table-wrap" tabindex="0" role="region" aria-label="Group table">
+<table>
+  <caption>Resolved policy groups</caption>
+  <thead>
+    <tr>
+      <th scope="col">Group</th>
+      <th scope="col">Selector</th>
+      <th scope="col">Owner</th>
+      <th scope="col">Members</th>
+    </tr>
+  </thead>
+  <tbody>
+    {{range .Groups}}
+    <tr>
+      <th scope="row">{{.Name}}</th>
+      <td><span class="mono small">{{.Selector}}</span>{{if .Description}}<br><span class="muted">{{.Description}}</span>{{end}}</td>
+      <td>{{.Owner}}</td>
+      <td>
+        <ul class="plain members">
+          {{range .Members}}
+          <li><span class="mono">{{.CIDR}}</span> <span class="muted">{{.Name}} · {{.Site}}</span></li>
+          {{end}}
+        </ul>
+      </td>
+    </tr>
+    {{else}}
+    <tr><td colspan="4" class="muted">No groups in the intent.</td></tr>
+    {{end}}
+  </tbody>
+</table>
+</div>
+{{template "foot" .}}{{end}}

@@ -1,0 +1,62 @@
+{{define "head"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Meta.Title}} · Simpul</title>
+  <link rel="stylesheet" href="/static/panel.css">
+  <script src="/static/htmx.min.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="wordmark" href="/">
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <path d="M7.2 7.4c-2.6 0-4.7 2.1-4.7 4.6s2.1 4.6 4.7 4.6c3.6 0 6.1-5.6 9.6-5.6 2.6 0 4.7 2.1 4.7 4.6s-2.1 4.6-4.7 4.6c-3.6 0-6.1-5.6-9.6-5.6Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M7.2 7.4c3.6 0 6.1 5.6 9.6 5.6M16.8 16.6c-3.6 0-6.1-5.6-9.6-5.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+        <span>simpul</span>
+      </a>
+      <nav aria-label="Primary">
+        <a href="/" {{if eq .Meta.Active "overview"}}aria-current="page"{{end}}>Overview</a>
+        <a href="/tunnels" {{if eq .Meta.Active "tunnels"}}aria-current="page"{{end}}>Tunnels</a>
+        <a href="/groups" {{if eq .Meta.Active "groups"}}aria-current="page"{{end}}>Groups</a>
+        <a href="/plan" {{if eq .Meta.Active "plan"}}aria-current="page"{{end}}>Plan</a>
+        <a href="/audit" {{if eq .Meta.Active "audit"}}aria-current="page"{{end}}>Audit</a>
+      </nav>
+      <div class="session">
+        <span class="muted">{{.Meta.User}}</span>
+        <span class="badge scope">{{.Meta.Scope}}</span>
+        <form method="post" action="/logout" class="inline-form">
+          <input type="hidden" name="csrf" value="{{.Meta.CSRF}}">
+          <button type="submit" class="link-button">Sign out</button>
+        </form>
+      </div>
+    </div>
+  </header>
+  <main id="main" tabindex="-1">
+    {{if .Meta.Error}}<div class="alert danger" role="alert"><strong>Problem:</strong> {{.Meta.Error}}</div>{{end}}
+    {{if .Meta.Flash}}<div class="alert success" role="status">{{.Meta.Flash}}</div>{{end}}
+{{end}}
+
+{{define "foot"}}
+  </main>
+  <footer class="foot">
+    <span class="muted">Simpul control panel</span>
+    <span class="muted">Read-only unless your session has apply scope.</span>
+  </footer>
+  <script>
+    (function () {
+      var reason = document.getElementById('apply-reason');
+      var button = document.getElementById('apply-button');
+      if (!reason || !button) return;
+      button.disabled = true;
+      function update() { button.disabled = reason.value.trim() === ''; }
+      reason.addEventListener('input', update);
+      update();
+    }());
+  </script>
+</body>
+</html>
+{{end}}

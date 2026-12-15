@@ -6,6 +6,7 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -37,6 +38,8 @@ type Server struct {
 	applyMu       sync.Mutex
 	lastDriftMu   sync.Mutex
 	lastDrift     map[string]time.Time
+	sessionKey    []byte
+	sessionTTL    time.Duration
 	tlsConfig     *tls.Config
 }
 
@@ -62,6 +65,11 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	sessionKey := make([]byte, 32)
+	if _, err := rand.Read(sessionKey); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("generate panel session key: %w", err)
+	}
 
 	server := &Server{
 		cfg:           cfg,
@@ -72,6 +80,8 @@ func New(cfg Config) (*Server, error) {
 		plans:         newPlanCache(time.Now),
 		metrics:       metrics.NewRegistry(),
 		lastDrift:     make(map[string]time.Time),
+		sessionKey:    sessionKey,
+		sessionTTL:    8 * time.Hour,
 	}
 	if !cfg.RateLimit.Disabled {
 		server.limiter = newRateLimiter(cfg.RateLimit.RequestsPerSecond, cfg.RateLimit.Burst)
@@ -128,6 +138,16 @@ func (s *Server) routes() []route {
 		{http.MethodGet, "/v1/groups/{name}/members", s.requireRead(http.HandlerFunc(s.handleGroupMembers))},
 		{http.MethodPost, "/v1/apply", s.requireApply(http.HandlerFunc(s.handleApply))},
 		{http.MethodPost, "/v1/webhooks/github", http.HandlerFunc(s.handleGitHubWebhook)},
+		{http.MethodGet, "/", s.requirePanel(http.HandlerFunc(s.handlePanelOverview))},
+		{http.MethodGet, "/tunnels", s.requirePanel(http.HandlerFunc(s.handlePanelTunnels))},
+		{http.MethodGet, "/groups", s.requirePanel(http.HandlerFunc(s.handlePanelGroups))},
+		{http.MethodGet, "/plan", s.requirePanel(http.HandlerFunc(s.handlePanelPlan))},
+		{http.MethodGet, "/audit", s.requirePanel(http.HandlerFunc(s.handlePanelAudit))},
+		{http.MethodGet, "/login", http.HandlerFunc(s.handlePanelLoginGet)},
+		{http.MethodPost, "/login", http.HandlerFunc(s.handlePanelLoginPost)},
+		{http.MethodPost, "/logout", s.requirePanel(http.HandlerFunc(s.handlePanelLogout))},
+		{http.MethodPost, "/apply", s.requirePanel(http.HandlerFunc(s.handlePanelApply))},
+		{http.MethodGet, "/static/{path}", http.HandlerFunc(s.handlePanelStatic)},
 	}
 }
 
