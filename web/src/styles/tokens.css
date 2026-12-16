@@ -1,9 +1,15 @@
 :root {
   --ink: #0c1512;
   --surface: #132320;
+  --surface-hover: #182b27;
   --border: #1f3a33;
+  --border-strong: #2c4a42;
   --brand: #2bb673;
   --brand-hover: #34c982;
+  --brand-soft: color-mix(in srgb, var(--brand) 15%, transparent);
+  --link: #89c7ff;
+  --link-hover: #b3ddff;
+  --focus: #9ed2ff;
   --warn: #f5a524;
   --danger: #e5484d;
   --text: #e8f1ed;
@@ -14,7 +20,16 @@
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
+  --space-5: 20px;
   --space-6: 24px;
+  --space-8: 32px;
+  --text-page: 1.75rem;
+  --text-section: 1rem;
+  --text-body: 0.9375rem;
+  --text-data: 0.875rem;
+  --text-small: 0.8125rem;
+  --text-label: 0.6875rem;
+  --content-width: 1040px;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --fast: 160ms;
   --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
