@@ -33,6 +33,10 @@ jobs:
         working-directory: web
         run: npm ci && npm run build
 
+      - name: Test web panel
+        working-directory: web
+        run: npm test
+
       - name: Build
         run: go build ./...
 

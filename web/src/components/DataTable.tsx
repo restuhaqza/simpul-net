@@ -12,7 +12,7 @@ interface DataTableProps<T> {
   columns: Column<T>[]
   rows: T[]
   rowKey: (row: T) => string
-  empty: string
+  empty: ReactNode
 }
 
 export function DataTable<T>({ caption, columns, rows, rowKey, empty }: DataTableProps<T>) {

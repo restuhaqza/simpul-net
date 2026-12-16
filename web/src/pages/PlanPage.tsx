@@ -5,7 +5,9 @@ import type { Change, Session } from '../api'
 import { Card } from '../components/Card'
 import { DataTable } from '../components/DataTable'
 import type { Column } from '../components/DataTable'
-import { ErrorNotice, LoadingState } from '../components/Feedback'
+import { ErrorNotice, PageError, PageLoading } from '../components/Feedback'
+import { PageHead } from '../components/PageHead'
+import { screenFor } from '../screens'
 import { useResource } from '../useResource'
 
 interface PlanRow {
@@ -59,16 +61,25 @@ export function PlanPage({ session }: { session: Session }) {
   const [applying, setApplying] = useState(false)
   const [flash, setFlash] = useState('')
   const [applyError, setApplyError] = useState('')
+  const eyebrow = screenFor('/plan').eyebrow
 
-  if (plan.loading && !plan.data) return <LoadingState />
+  if (plan.loading && !plan.data) {
+    return <PageLoading eyebrow={eyebrow} title="Plan" />
+  }
   if (plan.error && !plan.data) {
     return (
-      <main className="page">
-        <ErrorNotice message={plan.error} />
-      </main>
+      <PageError
+        eyebrow={eyebrow}
+        title="Plan"
+        message={plan.error}
+        hint="Check that the Simpul server and device connection are reachable, then retry."
+        retry={plan.reload}
+      />
     )
   }
-  if (!plan.data) return <LoadingState />
+  if (!plan.data) {
+    return <PageLoading eyebrow={eyebrow} title="Plan" />
+  }
 
   const data = plan.data
   const changes = data.plan.changes.length
@@ -78,6 +89,7 @@ export function PlanPage({ session }: { session: Session }) {
       : `Apply ${changes} change${changes === 1 ? '' : 's'} to ${data.device}`
   const applyBlocked = !data.apply_allowed
   const buttonDisabled = applyBlocked || applying || reason.trim() === ''
+  const planUnavailable = Boolean(data.error) || Boolean(data.problems?.length)
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -105,40 +117,61 @@ export function PlanPage({ session }: { session: Session }) {
 
   return (
     <main className="page" id="main" tabIndex={-1}>
-      <div className="page-head">
-        <div>
-          <p className="eyebrow">Change</p>
-          <h1>Plan</h1>
-          <p className="muted">
+      <PageHead
+        eyebrow={eyebrow}
+        title="Plan"
+        description={
+          <>
             Device <span className="mono">{data.device}</span> · plan{' '}
             <span className="mono">{data.plan.plan_id || 'unavailable'}</span>
-          </p>
-        </div>
-      </div>
+          </>
+        }
+      />
 
-      {data.error ? <ErrorNotice title="Plan unavailable." message={data.error} /> : null}
+      {data.error ? (
+        <ErrorNotice
+          title="Plan is unavailable."
+          message={data.error}
+          hint="Check that the intent file is readable and the device is reachable, then retry."
+          retry={plan.reload}
+        />
+      ) : null}
       {data.problems?.length ? (
         <ErrorNotice
           title="Intent is not valid."
           message={data.problems.join('; ')}
+          hint="Fix the intent problems, then retry the plan."
+          retry={plan.reload}
         />
       ) : null}
-      {applyError ? <ErrorNotice title="Apply failed." message={applyError} /> : null}
+      {applyError ? (
+        <ErrorNotice
+          title="Apply failed."
+          message={applyError}
+          hint="The device may be unchanged. Review the message above and try again."
+        />
+      ) : null}
       {flash ? (
         <div className="notice success" role="status">
-          <strong>Applied.</strong>
-          <span className="muted">{flash}</span>
+          <div className="notice-copy">
+            <strong>Applied.</strong>
+            <span className="notice-detail">{flash}</span>
+          </div>
         </div>
       ) : null}
 
       <Card title="Changes">
-        <p className="muted">{data.plan.summary || 'No plan summary.'}</p>
+        <p className="card-lead">{data.plan.summary || 'No plan summary.'}</p>
         <DataTable
           caption="Plan changes"
           columns={planColumns}
           rows={planRows(data.plan.changes)}
           rowKey={(row) => row.key}
-          empty="No changes; the device matches the intent."
+          empty={
+            planUnavailable
+              ? 'No changes are available until the plan succeeds.'
+              : 'No changes; the device matches the intent. Nothing to apply.'
+          }
         />
       </Card>
 
@@ -148,9 +181,14 @@ export function PlanPage({ session }: { session: Session }) {
             The plan id binds the desired configuration and the current device state.
           </p>
           {applyBlocked ? (
-            <p className="blocked-reason" role="status">
-              {data.apply_blocked_reason || 'Apply is unavailable for this plan.'}
-            </p>
+            <>
+              <p className="blocked-reason" role="status">
+                {data.apply_blocked_reason || 'Apply is unavailable for this plan.'}
+              </p>
+              <button className="button" type="button" disabled>
+                {label}
+              </button>
+            </>
           ) : (
             <form className="apply-form" onSubmit={(event) => void submit(event)}>
               <label htmlFor="apply-reason">Reason</label>
@@ -160,10 +198,11 @@ export function PlanPage({ session }: { session: Session }) {
                 rows={3}
                 required
                 value={reason}
+                aria-describedby="apply-reason-hint"
                 onChange={(event) => setReason(event.target.value)}
                 placeholder="Ticket, change window, or why this apply is happening"
               />
-              <p className="muted small">
+              <p id="apply-reason-hint" className="muted small">
                 Required. The reason is written to the audit log.
               </p>
               <button className="button" type="submit" disabled={buttonDisabled}>
@@ -171,11 +210,6 @@ export function PlanPage({ session }: { session: Session }) {
               </button>
             </form>
           )}
-          {applyBlocked ? (
-            <button className="button" type="button" disabled>
-              {label}
-            </button>
-          ) : null}
         </div>
       </Card>
     </main>

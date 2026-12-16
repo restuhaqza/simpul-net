@@ -1,21 +1,15 @@
 import { getAudit } from '../api'
 import type { AuditEntry } from '../api'
+import { auditResultTone } from '../auditTone'
 import { Card } from '../components/Card'
 import { DataTable } from '../components/DataTable'
 import type { Column } from '../components/DataTable'
-import { ErrorNotice, LoadingState } from '../components/Feedback'
+import { PageError, PageLoading } from '../components/Feedback'
+import { PageHead } from '../components/PageHead'
 import { StatusPill } from '../components/StatusPill'
-import type { StatusTone } from '../components/StatusPill'
 import { formatTime, shortID } from '../format'
+import { screenFor } from '../screens'
 import { useResource } from '../useResource'
-
-function resultTone(result: string): StatusTone {
-  if (result === 'applied' || result === 'repaired' || result === 'clean' || result === 'noop') {
-    return 'ok'
-  }
-  if (result === 'repairing') return 'warn'
-  return 'bad'
-}
 
 const columns: Column<AuditEntry>[] = [
   {
@@ -34,50 +28,72 @@ const columns: Column<AuditEntry>[] = [
   {
     key: 'result',
     label: 'Result',
-    render: (entry) => <StatusPill tone={resultTone(entry.result)}>{entry.result}</StatusPill>,
+    render: (entry) => (
+      <StatusPill tone={auditResultTone(entry.result)}>{entry.result}</StatusPill>
+    ),
   },
   {
     key: 'reason',
     label: 'Reason',
     render: (entry) => (
-      <div className="audit-reason">
-        <span>{entry.reason || '—'}</span>
-        {entry.object ? <span className="muted small wrap">{entry.object}</span> : null}
-        {entry.summary ? <span className="muted small">{entry.summary}</span> : null}
-      </div>
+      <dl className="audit-reason">
+        <div className="audit-reason-row">
+          <dt>Reason</dt>
+          <dd>{entry.reason || '—'}</dd>
+        </div>
+        {entry.object ? (
+          <div className="audit-reason-row">
+            <dt>Intent</dt>
+            <dd className="mono wrap">{entry.object}</dd>
+          </div>
+        ) : null}
+        {entry.summary ? (
+          <div className="audit-reason-row">
+            <dt>Summary</dt>
+            <dd className="muted wrap">{entry.summary}</dd>
+          </div>
+        ) : null}
+      </dl>
     ),
   },
 ]
 
 export function AuditPage() {
   const audit = useResource(getAudit)
+  const eyebrow = screenFor('/audit').eyebrow
 
-  if (audit.loading && !audit.data) return <LoadingState />
+  if (audit.loading && !audit.data) {
+    return <PageLoading eyebrow={eyebrow} title="Audit" />
+  }
   if (audit.error && !audit.data) {
     return (
-      <main className="page">
-        <ErrorNotice message={audit.error} />
-      </main>
+      <PageError
+        eyebrow={eyebrow}
+        title="Audit"
+        message={audit.error}
+        hint="Check that the Simpul server is reachable, then retry."
+        retry={audit.reload}
+      />
     )
   }
-  if (!audit.data) return <LoadingState />
+  if (!audit.data) {
+    return <PageLoading eyebrow={eyebrow} title="Audit" />
+  }
 
   return (
     <main className="page" id="main" tabIndex={-1}>
-      <div className="page-head">
-        <div>
-          <p className="eyebrow">Observe</p>
-          <h1>Audit</h1>
-          <p className="muted">Newest first. Reasons are operator supplied; results include failures.</p>
-        </div>
-      </div>
+      <PageHead
+        eyebrow={eyebrow}
+        title="Audit"
+        description="Newest first. Reasons are operator supplied; results include failures."
+      />
       <Card title="Recent audit entries">
         <DataTable
           caption="Recent audit entries"
           columns={columns}
           rows={audit.data.rows}
           rowKey={(entry) => String(entry.id)}
-          empty="No audit rows yet."
+          empty="No audit entries yet. Applies, no-ops, and reconcile rounds appear here."
         />
       </Card>
     </main>

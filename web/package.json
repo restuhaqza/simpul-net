@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test src/screens.test.ts",
     "build": "tsc -b && vite build && node scripts/ensure-placeholder.mjs",
     "preview": "vite preview"
   },

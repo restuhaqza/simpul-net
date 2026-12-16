@@ -44,4 +44,27 @@ runs, and the build recreates it after Vite empties the output directory.
 ## Typography and colour
 
 Design-system tokens live in `src/styles/tokens.css` as CSS custom properties.
-Components consume those variables; no component hard-codes a colour.
+Components consume those variables; no component hard-codes a colour. The type
+scale runs from an 11px uppercase label to a 16px section title, 15px body, 14px
+table data, and a 28px page title, so dense operational data stays readable next
+to headings.
+
+## UX principles
+
+- One primary thing per screen. Overview leads with the device status answer,
+  then the specific issues, then supporting detail.
+- State changes carry a label and a mark, not colour alone. Status pills and
+  banners always include words.
+- Status colour never also means clickable. Brand green is for primary actions
+  and healthy states; links use their own colour and underline on hover.
+- Errors say what happened, what to do next, and offer a retry action.
+- Loading uses a quiet skeleton rather than a spinner alone; empty states say
+  what will appear there or what to do next.
+- Keyboard focus is visible on every interactive control, with a skip link to
+  the main content.
+- No horizontal page overflow at 390px; wide tables scroll inside their wrapper.
+- Motion is only for feedback, under 200ms, with an ease-out curve, and respects
+  `prefers-reduced-motion`.
+- Page eyebrows follow the single taxonomy in `src/screens.ts`: Observe for
+  Overview, Tunnels, and Groups; Change for Plan; Audit for Audit. Run
+  `npm test` to verify the mapping.

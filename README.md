@@ -4,7 +4,7 @@
 
 Simpul manages IPsec VPN policy as code. An operator writes the intent in one YAML file, reviews and versions it, and a single binary renders and applies it to the device. The project is early: P1 covered intent validation, strongSwan rendering, `plan`/`apply`/`observe`, and an audit log; P2 added device snapshots, `drift`, secret fingerprints, and daemon health; P3 adds an automatic `reconcile` loop, snapshot retention, an HTTP API with scoped bearer tokens, optional apply mTLS, a GitHub PR webhook, and a server-rendered control panel. P4 ports all five control-panel screens to React + Vite at `/app/` and retires the template panel.
 
-![Simpul React control panel overview showing readiness, tunnel health, drift, pending plan, and managed tunnels](docs/screenshots/panel-overview.png)
+![Simpul React control panel overview showing device status, drift issues, readiness, pending plan, managed tunnels, and recent activity](docs/screenshots/panel-overview.png)
 
 *React control panel overview with demo data.*
 

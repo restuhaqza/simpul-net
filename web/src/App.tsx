@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { NavLink, Route, Routes } from 'react-router-dom'
+import { Link, NavLink, Route, Routes } from 'react-router-dom'
 import { ApiError, getSession } from './api'
 import type { Session } from './api'
 import { ErrorNotice, LoadingState } from './components/Feedback'
@@ -9,6 +9,7 @@ import { NotFoundPage } from './pages/NotFoundPage'
 import { OverviewPage } from './pages/OverviewPage'
 import { PlanPage } from './pages/PlanPage'
 import { TunnelsPage } from './pages/TunnelsPage'
+import { screens } from './screens'
 
 type SessionState =
   | { kind: 'loading' }
@@ -20,7 +21,7 @@ function Header({ session }: { session: Session }) {
   return (
     <header className="topbar">
       <div className="topbar-inner">
-        <NavLink className="wordmark" to="/">
+        <Link className="wordmark" to="/">
           <svg className="brand-mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
             <path
               d="M7.2 7.4c-2.6 0-4.7 2.1-4.7 4.6s2.1 4.6 4.7 4.6c3.6 0 6.1-5.6 9.6-5.6 2.6 0 4.7 2.1 4.7 4.6s-2.1 4.6-4.7 4.6c-3.6 0-6.1-5.6-9.6-5.6Z"
@@ -32,19 +33,19 @@ function Header({ session }: { session: Session }) {
             />
           </svg>
           <span>simpul</span>
-        </NavLink>
+        </Link>
         <nav className="primary-nav" aria-label="Primary">
-          <NavLink to="/" end>
-            Overview
-          </NavLink>
-          <NavLink to="/tunnels">Tunnels</NavLink>
-          <NavLink to="/groups">Groups</NavLink>
-          <NavLink to="/plan">Plan</NavLink>
-          <NavLink to="/audit">Audit</NavLink>
+          {screens.map((screen) => (
+            <NavLink key={screen.path} to={screen.path} end={screen.end}>
+              {screen.label}
+            </NavLink>
+          ))}
         </nav>
         <div className="session">
-          <span className="muted">{session.name}</span>
-          <span className="scope">{session.scope}</span>
+          <span className="session-name">{session.name}</span>
+          <span className="scope">
+            {session.scope === 'apply' ? 'apply scope' : 'read-only'}
+          </span>
           <form method="post" action="/logout" className="inline-form">
             <input type="hidden" name="csrf" value={session.csrf} />
             <button className="link-button" type="submit">
@@ -99,7 +100,11 @@ export function App() {
   }, [loadSession])
 
   if (state.kind === 'loading') {
-    return <LoadingState />
+    return (
+      <main className="page page-centered">
+        <LoadingState label="Loading your session…" />
+      </main>
+    )
   }
 
   if (state.kind === 'unauthorized') {
@@ -108,14 +113,16 @@ export function App() {
 
   if (state.kind === 'error') {
     return (
-      <main className="page">
+      <main className="page page-centered">
         <section className="card signin">
           <p className="eyebrow">Control panel</p>
           <h1>Panel unavailable</h1>
-          <ErrorNotice message={state.message} />
-          <button className="button" type="button" onClick={() => void loadSession()}>
-            Retry
-          </button>
+          <ErrorNotice
+            title="The panel could not load."
+            message={state.message}
+            hint="Check the Simpul server connection, then retry."
+            retry={() => void loadSession()}
+          />
         </section>
       </main>
     )
@@ -123,6 +130,9 @@ export function App() {
 
   return (
     <>
+      <a className="skip-link" href="#main">
+        Skip to content
+      </a>
       <Header session={state.session} />
       <Routes>
         <Route path="/" element={<OverviewPage />} />
@@ -132,10 +142,6 @@ export function App() {
         <Route path="/audit" element={<AuditPage />} />
         <Route path="*" element={<NotFoundPage />} />
       </Routes>
-      <footer className="foot">
-        <span>Simpul control panel</span>
-        <span>Read-only unless your session has apply scope.</span>
-      </footer>
     </>
   )
 }
